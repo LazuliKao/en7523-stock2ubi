@@ -133,7 +133,8 @@ fn serve(fd: c.fd_t, session: *Session) !bool {
             try http.reply(fd, "400 Bad Request", "无效 HTTP 请求。\n");
         return false;
     };
-    const path = request.path;
+    const verified = std.mem.startsWith(u8, request.path, "/verified/");
+    const path = if (verified) request.path["/verified".len..] else request.path;
 
     if (eql(u8, request.method, "GET") and request.length == 0) {
         if (eql(u8, path, "/")) {
@@ -150,8 +151,7 @@ fn serve(fd: c.fd_t, session: *Session) !bool {
                 try http.reply(fd, "500 Internal Server Error", "无法从原厂 reservearea 生成 factory.bin。请下载原始分区并查看设备日志。\n");
                 return false;
             };
-            try http.head(fd, "200 OK", upload_type, image.len, "factory.bin");
-            try os.sendAll(fd, image);
+            try backup.image(fd, image, "factory.bin", verified);
         } else if (eql(u8, path, "/backup.tar")) {
             if (session.flash_started) {
                 try http.reply(fd, "409 Conflict", "已开始写入，本次运行中不再提供原厂备份。\n");
@@ -163,7 +163,7 @@ fn serve(fd: c.fd_t, session: *Session) !bool {
                         break :name "hl202-stock-backup.tar";
                     },
                 } else "mtd-backup.tar";
-                try backup.all(fd, session.partitions, name);
+                try backup.all(fd, session.partitions, name, verified);
             }
         } else if (std.mem.startsWith(u8, path, "/backup/")) {
             const index = std.fmt.parseInt(u32, path["/backup/".len..], 10) catch null;
@@ -173,10 +173,10 @@ fn serve(fd: c.fd_t, session: *Session) !bool {
             } else if (session.flash_started) {
                 try http.reply(fd, "409 Conflict", "已开始写入，本次运行中不再提供原厂备份。\n");
             } else {
-                try backup.one(fd, partition.?);
+                try backup.one(fd, partition.?, verified);
             }
         } else try http.reply(fd, "404 Not Found", "页面不存在。\n");
-    } else if (eql(u8, request.method, "POST") and eql(u8, path, "/flash")) {
+    } else if (!verified and eql(u8, request.method, "POST") and eql(u8, path, "/flash")) {
         if (session.profile) |profile| return switch (profile) {
             .hl202_du_c => flashHl202(fd, session, request),
         };

@@ -4,6 +4,7 @@ import { Icon, Step } from './components';
 import { readDeviceData, type DeviceData, type Partition } from './device';
 import { FlashStep } from './flash';
 import { ThemePicker } from './theme';
+import { verifiedDownload, type DownloadProgress } from './download';
 import './style.css';
 
 const steps = [
@@ -35,7 +36,13 @@ function StepNav() {
 const focusLink = (link: HTMLAnchorElement | null) => link?.focus();
 type BackupChoice = 'requested' | 'skipped';
 
-function Download({ href, title, description, label, onLockedClick, focusOnUnlock, onClick }: {
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${Math.floor(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function Download({ href, title, description, label, onLockedClick, focusOnUnlock, onClick, onDownload }: {
   href: string;
   title: string;
   description: string;
@@ -43,6 +50,7 @@ function Download({ href, title, description, label, onLockedClick, focusOnUnloc
   onLockedClick?: () => void;
   focusOnUnlock?: boolean;
   onClick?: () => void;
+  onDownload: (event: MouseEvent) => void;
 }) {
   const action = <><Icon name="download" />{label}</>;
   return (
@@ -54,13 +62,37 @@ function Download({ href, title, description, label, onLockedClick, focusOnUnloc
             onKeyDown={event => {
               if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
             }}>{action}</button>
-        : <a class="button" href={href} download="" onClick={onClick} ref={focusOnUnlock ? focusLink : undefined}>{action}</a>}
+        : <a class="button" href={href} download="" onClick={event => { onDownload(event); onClick?.(); }} ref={focusOnUnlock ? focusLink : undefined}>{action}</a>}
     </div>
   );
 }
 
 function BackupStep({ partitions, hl202 }: { partitions: Partition[]; hl202: boolean }) {
   const [choice, setChoice] = useState<BackupChoice | null>(null);
+  const [downloadStatus, setDownloadStatus] = useState('');
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgress>();
+  const downloading = useRef(false);
+  async function download(event: MouseEvent) {
+    event.preventDefault();
+    if (downloading.current) return;
+    const link = event.currentTarget as HTMLAnchorElement;
+    downloading.current = true;
+    try {
+      setDownloadStatus('正在连接设备。完整备份可能需要较多浏览器内存。');
+      setDownloadProgress(undefined);
+      const result = await verifiedDownload(link.pathname, value => {
+        setDownloadProgress(value);
+        setDownloadStatus('正在下载到浏览器内存，请保持页面打开。');
+      }, setDownloadStatus);
+      const format = link.pathname === '/backup.tar' ? result.compressed ? '已在浏览器压缩为 TAR.GZ。' : '浏览器不支持压缩，已保留 TAR 格式。' : '';
+      setDownloadStatus(`原始数据 SHA-256 校验通过：${result.digest}。${format}文件已交给浏览器保存。`);
+    } catch (error) {
+      setDownloadProgress(undefined);
+      setDownloadStatus(`下载失败：${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      downloading.current = false;
+    }
+  }
   const clicks = useRef({ count: 0, started: 0 });
   const tapLocked = () => {
     const now = performance.now();
@@ -77,22 +109,27 @@ function BackupStep({ partitions, hl202 }: { partitions: Partition[]; hl202: boo
       <div class="downloads">
         <Download href="/backup.tar" title={hl202 ? '原厂分区备份' : '完整 MTD 备份'}
           description={hl202 ? `全部 ${partitions.length} 个 MTD 分区，包含本机出厂数据和配置。`
-            : `按设备分区表导出全部 ${partitions.length} 个 MTD 分区。`} label="下载备份（TAR）"
-          onClick={hl202 ? () => setChoice('requested') : undefined} />
+            : `按设备分区表导出全部 ${partitions.length} 个 MTD 分区。`} label="下载备份（TAR.GZ）"
+          onDownload={download} onClick={hl202 ? () => setChoice('requested') : undefined} />
         {hl202 && <Download href="/factory.bin" title="本机校准数据" onLockedClick={choice ? undefined : tapLocked}
           focusOnUnlock={choice === 'skipped'}
           description={choice === 'requested' ? '刷引导前保存本机的 MAC 和校准数据（512 KiB）。'
             : choice === 'skipped' ? '已跳过 TAR 备份步骤，可以下载本机校准数据（512 KiB）。'
-            : '请先点击「下载备份（TAR）」，再下载本机校准数据。'}
-          label="下载 factory.bin" />}
+            : '请先点击「下载备份（TAR.GZ）」，再下载本机校准数据。'}
+          label="下载 factory.bin" onDownload={download} />}
       </div>
+      <p class="download-status" role="status">{downloadStatus}</p>
+      {downloadProgress && <div class="download-progress">
+        <progress max={downloadProgress.total} value={downloadProgress.received} aria-label="下载进度" />
+        <span>{(downloadProgress.received / downloadProgress.total * 100).toFixed(1)}% · {formatBytes(downloadProgress.received)} / {formatBytes(downloadProgress.total)} · 平均 {formatBytes(downloadProgress.bytesPerSecond)}/s</span>
+      </div>}
       <details class="partition-list">
         <summary>单独下载各分区 <Icon name="chevron" /></summary>
         <div class="table-wrap">
           <table>
             <thead><tr><th scope="col">MTD</th><th scope="col">分区</th><th scope="col">字节数</th><th scope="col">操作</th></tr></thead>
             <tbody>{partitions.map(({ index, name, size }) => (
-              <tr key={index}><td>mtd{index}</td><td>{name}</td><td>{size}</td><td><a href={`/backup/${index}`} download="">下载</a></td></tr>
+              <tr key={index}><td>mtd{index}</td><td>{name}</td><td>{size}</td><td><a href={`/backup/${index}`} download="" onClick={download}>下载</a></td></tr>
             ))}</tbody>
           </table>
         </div>

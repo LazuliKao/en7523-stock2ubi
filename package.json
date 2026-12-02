@@ -12,6 +12,7 @@
     "check": "tsc --noEmit && vite build --mode check"
   },
   "dependencies": {
+    "@noble/hashes": "1.8.0",
     "preact": "10.29.8"
   },
   "devDependencies": {

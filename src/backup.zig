@@ -22,27 +22,53 @@ fn nameFor(out: *[80]u8, partition: Partition) ![]const u8 {
     return std.fmt.bufPrint(out, "mtd{d:0>2}-{s}.bin", .{ partition.index, safe[0..n] });
 }
 
-fn streamPartition(fd: c.fd_t, source: c.fd_t, size: usize) !void {
+const Digest = std.crypto.hash.sha2.Sha256;
+
+fn send(fd: c.fd_t, data: []const u8, digest: ?*Digest) !void {
+    try os.sendAll(fd, data);
+    if (digest) |d| d.update(data);
+}
+
+fn finish(fd: c.fd_t, digest: ?*Digest) !void {
+    if (digest) |d| {
+        var result: [Digest.digest_length]u8 = undefined;
+        d.final(&result);
+        try os.sendAll(fd, &result);
+    }
+}
+
+pub fn image(fd: c.fd_t, data: []const u8, filename: []const u8, verified: bool) !void {
+    try http.head(fd, "200 OK", "application/octet-stream", data.len + @as(usize, if (verified) Digest.digest_length else 0), filename);
+    var digest = Digest.init(.{});
+    const d: ?*Digest = if (verified) &digest else null;
+    try send(fd, data, d);
+    try finish(fd, d);
+}
+
+fn streamPartition(fd: c.fd_t, source: c.fd_t, size: usize, digest: ?*Digest) !void {
     var left = size;
     while (left != 0) {
         const chunk = buffer[0..@min(left, buffer.len)];
         try os.readExact(source, chunk);
-        try os.sendAll(fd, chunk);
+        try send(fd, chunk, digest);
         left -= chunk.len;
     }
 }
 
-pub fn one(fd: c.fd_t, partition: Partition) !void {
+pub fn one(fd: c.fd_t, partition: Partition, verified: bool) !void {
     const source = mtd.open(partition.index, false) catch {
         return http.reply(fd, "500 Internal Server Error", "无法打开此 MTD 分区，请查看设备日志。\n");
     };
     defer os.close(source);
     var name_buf: [80]u8 = undefined;
-    try http.head(fd, "200 OK", "application/octet-stream", partition.size, try nameFor(&name_buf, partition));
-    try streamPartition(fd, source, partition.size);
+    try http.head(fd, "200 OK", "application/octet-stream", @as(u64, partition.size) + @as(u64, if (verified) Digest.digest_length else 0), try nameFor(&name_buf, partition));
+    var digest = Digest.init(.{});
+    const d: ?*Digest = if (verified) &digest else null;
+    try streamPartition(fd, source, partition.size, d);
+    try finish(fd, d);
 }
 
-pub fn all(fd: c.fd_t, partitions: []const Partition, filename: []const u8) !void {
+pub fn all(fd: c.fd_t, partitions: []const Partition, filename: []const u8, verified: bool) !void {
     const gpa = std.heap.page_allocator;
     const sources = try gpa.alloc(c.fd_t, partitions.len);
     defer gpa.free(sources);
@@ -57,14 +83,17 @@ pub fn all(fd: c.fd_t, partitions: []const Partition, filename: []const u8) !voi
             return http.reply(fd, "500 Internal Server Error", "部分 MTD 分区无法打开，请尝试单独下载并查看设备日志。\n");
         };
     }
-    try http.head(fd, "200 OK", "application/x-tar", len, filename);
+    try http.head(fd, "200 OK", "application/x-tar", len + @as(u64, if (verified) Digest.digest_length else 0), filename);
+    var digest = Digest.init(.{});
+    const d: ?*Digest = if (verified) &digest else null;
     for (partitions, sources) |p, source| {
         var name_buf: [80]u8 = undefined;
         const h = tar.header(try nameFor(&name_buf, p), p.size);
-        try os.sendAll(fd, &h);
-        try streamPartition(fd, source, p.size);
-        try os.sendAll(fd, zeroes[0..tar.padding(p.size)]);
+        try send(fd, &h, d);
+        try streamPartition(fd, source, p.size, d);
+        try send(fd, zeroes[0..tar.padding(p.size)], d);
     }
-    try os.sendAll(fd, &zeroes);
+    try send(fd, &zeroes, d);
+    try finish(fd, d);
     std.log.info("all {d} MTD partitions streamed", .{partitions.len});
 }

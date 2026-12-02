@@ -86,7 +86,10 @@ export function FlashStep({ mode, limits, can_write_factory, plain }: Pick<Devic
             <FilePicker id="fip" label="BL31 + U-Boot（FIP）" accept=".fip" hint="*bl31-uboot.fip" maxSize={limits?.fip} plain={plain} />
           </div>
           {can_write_factory ? <div class="factory-option">
-            <label><input type="checkbox" name="write-factory" defaultChecked aria-describedby="factory-help" /> 自动转换并写入 factory 卷</label>
+            <label class="factory-switch">
+              <input type="checkbox" role={plain ? undefined : 'switch'} name="write-factory" defaultChecked aria-describedby="factory-help" />
+              自动转换并写入 factory 卷
+            </label>
             <small id="factory-help">从本机原厂 reservearea 读取校准，随引导写入新 UBI；原校准分区保持不变。</small>
           </div> : !mode && <p class="message warn factory-option">未检测到可自动转换的原厂校准。若只写入引导，请先确认已保存可手动恢复的本机校准。</p>}
           <button class="button primary" type="submit"><Icon name="flash" />写入引导并重启</button>
