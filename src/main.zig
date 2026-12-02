@@ -14,7 +14,7 @@ const upload_type = "application/octet-stream";
 const zeroes: [2 * tar.block_size]u8 = @splat(0);
 var buffer: [64 * 1024]u8 = undefined;
 var write_buf: [layout.peb_size]u8 = undefined;
-var upload: [bootstrap.upload_size]u8 = undefined;
+var upload: [bootstrap.max_bl_size + bootstrap.max_fip_size]u8 = undefined;
 var factory_image: [factory.size]u8 = undefined;
 var factory_window: [std.compress.flate.max_window_len]u8 = undefined;
 
@@ -57,7 +57,8 @@ fn parseOptions(args: std.process.Args) !?Options {
 }
 
 fn preflight() !void {
-    var targets = try mtd.Targets.openChecked();
+    // Before an upload is available, only check blocks common to all valid sizes.
+    var targets = try mtd.Targets.openChecked(bootstrap.end(1));
     targets.close();
 }
 
@@ -74,7 +75,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (opts.check) {
         try preflight();
         try lockMemory();
-        std.debug.print("HL202 stock layout, writable MTD geometry and bootstrap bad-block checks passed. No write was performed.\n", .{});
+        std.debug.print("HL202 stock layout, writable MTD geometry and minimum bootstrap range checks passed. The full range is checked after upload. No write was performed.\n", .{});
         return;
     }
 
@@ -157,12 +158,7 @@ fn serve(fd: c.fd_t, session: *Session) !bool {
 }
 
 fn serveIndex(fd: c.fd_t, session: *const Session) !void {
-    var rows_buf: [4096]u8 = undefined;
-    var rows: std.Io.Writer = .fixed(&rows_buf);
-    for (layout.partitions, 0..) |p, i| {
-        try rows.print("<tr><td>mtd{d}</td><td>{s}</td><td>{d}</td><td><a href=\"/backup/{d}\">下载</a></td></tr>\n", .{ i, p.name, p.size, i });
-    }
-    const state: []const u8 = if (session.flash_started)
+    const mode: []const u8 = if (session.flash_started)
         "已尝试写入；本次运行已锁定。若写入报错，请保持通电并查看 Telnet 日志。"
     else if (session.backup_only)
         "当前为仅备份模式。"
@@ -170,17 +166,26 @@ fn serveIndex(fd: c.fd_t, session: *const Session) !void {
         @errorName(err)
     else
         "";
-    @setEvalBranchQuota(4096);
-    const rows_marker = "<!-- partitions -->";
-    const mode_marker = "<!-- mode -->";
-    const table_at = comptime std.mem.indexOf(u8, html, rows_marker).?;
-    const mode_at = comptime std.mem.indexOf(u8, html, mode_marker).?;
-    try http.head(fd, "200 OK", "text/html; charset=utf-8", html.len - rows_marker.len - mode_marker.len + rows.end + state.len, null);
-    try os.sendAll(fd, html[0..table_at]);
-    try os.sendAll(fd, rows.buffered());
-    try os.sendAll(fd, html[table_at + rows_marker.len .. mode_at]);
-    try os.sendAll(fd, state);
-    try os.sendAll(fd, html[mode_at + mode_marker.len ..]);
+    var data_buf: [2048]u8 = undefined;
+    var data: std.Io.Writer = .fixed(&data_buf);
+    try std.json.Stringify.value(.{
+        .mode = mode,
+        .partitions = &layout.partitions,
+        .limits = .{ .bl = bootstrap.max_bl_size, .fip = bootstrap.max_fip_size },
+    }, .{}, &data);
+    const json = data.buffered();
+    // The JSON lives in an HTML script data block; it must not contain markup.
+    if (std.mem.indexOfScalar(u8, json, '<') != null) return error.InvalidPageData;
+
+    @setEvalBranchQuota(4 * html.len);
+    const prefix = "id=\"device-data\">";
+    const placeholder = "null";
+    const marker = prefix ++ placeholder ++ "</script>";
+    const at = comptime std.mem.indexOf(u8, html, marker).? + prefix.len;
+    try http.head(fd, "200 OK", "text/html; charset=utf-8", html.len - placeholder.len + json.len, null);
+    try os.sendAll(fd, html[0..at]);
+    try os.sendAll(fd, json);
+    try os.sendAll(fd, html[at + placeholder.len ..]);
 }
 
 fn nameFor(out: []u8, index: usize) ![]const u8 {
@@ -245,13 +250,15 @@ fn flashRequest(fd: c.fd_t, session: *Session, request: http.Request) !bool {
         try http.reply(fd, "409 Conflict", "当前状态不可刷写，请查看页面和 Telnet 日志。\n");
         return false;
     }
-    if (request.length != bootstrap.upload_size or !eql(u8, request.content_type, upload_type)) {
+    const bl_length = request.bl_length orelse 0;
+    if (!bootstrap.validUploadSize(bl_length, request.length) or !eql(u8, request.content_type, upload_type)) {
         try http.reply(fd, "400 Bad Request", "BL1+BL2 / FIP 上传大小或类型错误。\n");
         return false;
     }
-    @memcpy(upload[0..request.body_prefix.len], request.body_prefix);
-    try os.readExact(fd, upload[request.body_prefix.len..]);
-    install(session) catch |err| {
+    const body = upload[0..request.length];
+    @memcpy(body[0..request.body_prefix.len], request.body_prefix);
+    try os.readExact(fd, body[request.body_prefix.len..]);
+    install(session, body[0..bl_length], body[bl_length..]) catch |err| {
         if (session.flash_started) std.log.err("NAND may be partially programmed; keep the device powered", .{});
         try reportFlashError(fd, err);
         return false;
@@ -268,20 +275,20 @@ fn reportFlashError(fd: c.fd_t, err: anyerror) !void {
     try http.reply(fd, "500 Internal Server Error", try std.fmt.bufPrint(&buf, "刷写失败：{s}。详情见 Telnet 日志。\n", .{@errorName(err)}));
 }
 
-fn install(session: *Session) !void {
-    var targets = try mtd.Targets.openChecked();
+fn install(session: *Session, bl: []const u8, fip: []const u8) !void {
+    var targets = try mtd.Targets.openChecked(bootstrap.end(fip.len));
     defer targets.close();
     var seq: u32 = 0;
     try os.random(std.mem.asBytes(&seq));
     seq = @max(seq, 1);
     try lockMemory();
     session.flash_started = true;
-    for (0..bootstrap.block_count) |i| {
-        bootstrap.render(&write_buf, i, upload[bootstrap.bl_size..][0..bootstrap.fip_size], seq);
+    for (0..bootstrap.blockCount(fip.len)) |i| {
+        bootstrap.render(&write_buf, i, fip, seq);
         try targets.writeVerify(@intCast((1 + i) * layout.peb_size), &write_buf);
     }
     @memset(&write_buf, 0xff);
-    @memcpy(write_buf[0..bootstrap.bl_size], upload[0..bootstrap.bl_size]);
+    @memcpy(write_buf[0..bl.len], bl);
     try targets.writeVerify(0, &write_buf);
 }
 

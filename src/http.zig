@@ -9,9 +9,16 @@ pub const Request = struct {
     method: []const u8,
     path: []const u8,
     length: usize = 0,
+    bl_length: ?usize = null,
     content_type: []const u8 = "",
     body_prefix: []const u8 = "",
 };
+
+fn parseLength(value: []const u8) !usize {
+    if (value.len == 0) return error.InvalidRequest;
+    for (value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidRequest;
+    return std.fmt.parseInt(usize, value, 10) catch error.InvalidRequest;
+}
 
 pub fn parse(bytes: []const u8) !Request {
     var lines = std.mem.splitSequence(u8, bytes, "\r\n");
@@ -33,10 +40,12 @@ pub fn parse(bytes: []const u8) !Request {
         for (key) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return error.InvalidRequest;
         const value = std.mem.trim(u8, line[sep + 1 ..], " \t");
         if (std.ascii.eqlIgnoreCase(key, "Content-Length")) {
-            if (length_seen or value.len == 0) return error.InvalidRequest;
-            for (value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidRequest;
-            result.length = std.fmt.parseInt(usize, value, 10) catch return error.InvalidRequest;
+            if (length_seen) return error.InvalidRequest;
+            result.length = try parseLength(value);
             length_seen = true;
+        } else if (std.ascii.eqlIgnoreCase(key, "X-BL-Length")) {
+            if (result.bl_length != null) return error.InvalidRequest;
+            result.bl_length = try parseLength(value);
         } else if (std.ascii.eqlIgnoreCase(key, "Content-Type")) {
             if (type_seen) return error.InvalidRequest;
             result.content_type = value;

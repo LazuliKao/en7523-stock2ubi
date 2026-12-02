@@ -67,11 +67,14 @@ pub fn validateStock() !void {
 }
 
 pub const Targets = struct {
+    end: u32,
     fds: [layout.devices.len]c.fd_t = @splat(-1),
 
-    pub fn openChecked() !Targets {
+    pub fn openChecked(end: u32) !Targets {
+        if (end < bootstrap.end(1) or end > bootstrap.end(bootstrap.max_fip_size) or end % layout.peb_size != 0)
+            return error.InvalidFlashRange;
         try validateStock();
-        var self: Targets = .{};
+        var self: Targets = .{ .end = end };
         errdefer self.close();
         for (layout.devices, &self.fds) |dev, *fd| {
             var path_buf: [80]u8 = undefined;
@@ -89,7 +92,7 @@ pub const Targets = struct {
             if ((m.flags & 0x400) == 0) return error.MtdNotWritable;
         }
         var abs: u32 = 0;
-        while (abs < bootstrap.end) : (abs += layout.peb_size) {
+        while (abs < end) : (abs += layout.peb_size) {
             const block = layout.blockAt(abs) orelse return error.InvalidFlashRange;
             var offset: i64 = block.offset;
             const rc = try os.check("MEMGETBADBLOCK", c.ioctl(self.fds[block.device], ioc(1, 11, i64), &offset));
@@ -106,7 +109,7 @@ pub const Targets = struct {
     }
 
     pub fn writeVerify(self: Targets, abs: u32, data: *const [layout.peb_size]u8) !void {
-        if (abs >= bootstrap.end) return error.InvalidFlashRange;
+        if (abs >= self.end) return error.InvalidFlashRange;
         const block = layout.blockAt(abs) orelse return error.InvalidFlashRange;
         const fd = self.fds[block.device];
         std.log.info("programming NAND offset 0x{x:0>8}", .{abs});

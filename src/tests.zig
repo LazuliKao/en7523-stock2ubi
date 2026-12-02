@@ -48,25 +48,27 @@ fn get(comptime T: type, data: []const u8, offset: usize) T {
     return std.mem.readInt(T, data[offset..][0..@sizeOf(T)], .big);
 }
 
-test "render two UBI tables, reconstruct the exact FIP and terminate BL2 scanning" {
+fn checkBootstrap(fip_size: usize, expected_fip_blocks: u32, expected_end: u32) !void {
     const gpa = std.testing.allocator;
-    const fip = try gpa.create([boot.fip_size]u8);
-    defer gpa.destroy(fip);
+    const fip = try gpa.alloc(u8, fip_size);
+    defer gpa.free(fip);
     for (fip, 0..) |*b, i| b.* = @truncate(i ^ (i >> 16));
     const peb = try gpa.create([layout.peb_size]u8);
     defer gpa.destroy(peb);
-    try expectEqual(0x100000, boot.end);
+    try expectEqual(expected_end, boot.end(fip.len));
+    const block_count = boot.blockCount(fip.len);
     var data_written: usize = 0;
-    for (0..boot.block_count) |i| {
+    for (0..block_count) |i| {
         boot.render(peb, i, fip, 0x72f31284);
         try expectEqualSlices(u8, "UBI#", peb[0..4]);
         try expectEqual(0x800, get(u32, peb, 16));
         try expectEqual(0x1000, get(u32, peb, 20));
         try expectEqual(0x72f31284, get(u32, peb, 24));
         try expectEqual(~std.hash.Crc32.hash(peb[0..60]), get(u32, peb, 60));
-        if (i == boot.block_count - 1) {
+        if (i == block_count - 1) {
             try expectEqualSlices(u8, "EOF", peb[5..8]);
             try expect(std.mem.allEqual(u8, peb[64..], 0xff));
+            try expect(layout.blockAt(expected_end - layout.peb_size) != null);
             continue;
         }
         try expectEqualSlices(u8, "\x00\x00\x00", peb[5..8]);
@@ -87,24 +89,45 @@ test "render two UBI tables, reconstruct the exact FIP and terminate BL2 scannin
             try expectEqual(2, vid[5]);
             try expectEqual(0, get(u32, vid, 8));
             try expectEqual(i - 2, get(u32, vid, 12));
-            try expectEqual(4, get(u32, vid, 24));
+            try expectEqual(expected_fip_blocks, get(u32, vid, 24));
             const size = get(u32, vid, 20);
+            try expectEqual(@min(layout.leb_size, fip.len - data_written), size);
             try expectEqualSlices(u8, fip[data_written..][0..size], data[0..size]);
             try expectEqual(~std.hash.Crc32.hash(data[0..size]), get(u32, vid, 32));
             try expect(std.mem.allEqual(u8, data[size..], 0xff));
             data_written += size;
         }
     }
-    try expectEqual(boot.fip_size, data_written);
+    try expectEqual(fip.len, data_written);
+}
+
+test "render two UBI tables, reconstruct variable FIP sizes and place the EOF block" {
+    try checkBootstrap(layout.leb_size, 1, 0xa0000);
+    try checkBootstrap(layout.leb_size + 1, 2, 0xc0000);
+    try checkBootstrap(450019, 4, 0x100000); // The previously verified pair.
+    try checkBootstrap(boot.max_fip_size, 9, 0x1a0000);
+}
+
+test "boot pair upload bounds apply independently to both images" {
+    try expect(boot.validUploadSize(83794, 83794 + 450019));
+    try expect(boot.validUploadSize(boot.max_bl_size, boot.max_bl_size + boot.max_fip_size));
+    try expect(!boot.validUploadSize(0, 1));
+    try expect(!boot.validUploadSize(1, 0));
+    try expect(!boot.validUploadSize(1, 1));
+    try expect(!boot.validUploadSize(boot.max_bl_size + 1, boot.max_bl_size + 2));
+    try expect(!boot.validUploadSize(1, 1 + boot.max_fip_size + 1));
 }
 
 test "HTTP uploads require unambiguous framing" {
-    const req = try http.parse("POST /flash HTTP/1.1\r\nContent-Type: application/octet-stream\r\ncontent-length: 533813");
+    const req = try http.parse("POST /flash HTTP/1.1\r\nContent-Type: application/octet-stream\r\ncontent-length: 533813\r\nx-bl-length: 83794");
     try expectEqualSlices(u8, "/flash", req.path);
-    try expectEqual(boot.upload_size, req.length);
+    try expectEqual(533813, req.length);
+    try expectEqual(@as(?usize, 83794), req.bl_length);
     try expectEqualSlices(u8, "application/octet-stream", req.content_type);
     try expectEqualSlices(u8, "/", (try http.parse("GET /?x=1 HTTP/1.1")).path);
     try expectError(error.InvalidRequest, http.parse("POST /flash HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 1"));
+    try expectError(error.InvalidRequest, http.parse("POST /flash HTTP/1.1\r\nX-BL-Length: 1\r\nx-bl-length: 2"));
+    try expectError(error.InvalidRequest, http.parse("POST /flash HTTP/1.1\r\nX-BL-Length: +12"));
     try expectError(error.UnsupportedRequest, http.parse("POST /flash HTTP/1.1\r\nTransfer-Encoding: chunked"));
     try expectError(error.InvalidRequest, http.parse("POST /flash HTTP/1.1\r\nContent-Length: +12"));
 }
