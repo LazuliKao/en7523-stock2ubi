@@ -52,8 +52,8 @@ fn parseOptions(args: std.process.Args) !?Options {
 
 const Profile = enum { hl202_du_c };
 
-fn detectProfile(partitions: []const layout.Partition) ?Profile {
-    const matches = hl202.detect(partitions) catch |err| {
+fn detectProfile() ?Profile {
+    const matches = hl202.detect() catch |err| {
         std.log.warn("HL202 probe: {s}; using generic MTD mode", .{@errorName(err)});
         return null;
     };
@@ -74,7 +74,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var mtd_text: [mtd.table_capacity]u8 = undefined;
     const partitions = try mtd.readPartitions(gpa, &mtd_text);
     defer gpa.free(partitions);
-    const profile = detectProfile(partitions);
+    const profile = detectProfile();
     if (opts.check) {
         try backup.check(partitions);
         if (profile) |device| switch (device) {

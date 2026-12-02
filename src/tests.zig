@@ -57,13 +57,14 @@ test "HL202 detection requires both stock model evidence and EN7523 platform" {
     const stock = "Manufacturer=H3CT\nModelName=HL202-DU\nInternalVersion=V100R001B07D006SP1202\n";
     const exact = "Manufacturer = H3CT\r\nModelName=HL202-DU-C\r\n";
     const platform = "econet,en7523";
-    try expect(identity.matches(stock, "5.4.55", platform));
-    try expect(identity.matches(exact, "5.4.55", "h3c,hl202-du-c\x00" ++ platform ++ "\x00"));
-    try expect(!identity.matches("Manufacturer=H3CT\nModelName=HL202-DU\n", "5.4.55", platform));
-    try expect(!identity.matches("Manufacturer=H3CT\nModelName=HM2004-DU\n", "5.4.55", platform));
-    try expect(!identity.matches(exact ++ "ModelName=Other\n", "5.4.55", platform));
-    try expect(!identity.matches(stock, "6.18.55", platform));
-    try expect(!identity.matches(stock, "5.4.55", "econet,en75230"));
+    try expect(identity.matches(stock, platform));
+    try expect(identity.matches(exact, "h3c,hl202-du-c\x00" ++ platform ++ "\x00"));
+    try expect(identity.matches("Manufacturer=H3CT\nModelName=HL202-DU\n", platform));
+    try expect(identity.matches("Manufacturer=H3CT\nModelName=HL202-DU\nInternalVersion=other\n", platform));
+    try expect(!identity.matches("Manufacturer=other\nModelName=HL202-DU\n", platform));
+    try expect(!identity.matches("Manufacturer=H3CT\nModelName=HM2004-DU\n", platform));
+    try expect(!identity.matches(exact ++ "ModelName=Other\n", platform));
+    try expect(!identity.matches(stock, "econet,en75230"));
 }
 
 test "only map aligned blocks in a contiguous writable prefix" {

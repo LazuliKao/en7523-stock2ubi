@@ -27,16 +27,12 @@ fn openFactory(partition: Partition) !c.fd_t {
     return fd;
 }
 
-pub fn detect(partitions: []const Partition) !bool {
+pub fn detect() !bool {
     var config_buf: [4096]u8 = undefined;
     const config = (try os.readOptionalText("/usr/etc/deviceParaStatic.conf", &config_buf)) orelse return false;
-    var release_buf: [256]u8 = undefined;
-    const release = (try os.readOptionalText("/proc/sys/kernel/osrelease", &release_buf)) orelse return false;
     var compatible_buf: [4096]u8 = undefined;
     const compatible = (try os.readOptionalText("/proc/device-tree/compatible", &compatible_buf)) orelse return false;
-    if (!identity.matches(config, release, compatible)) return false;
-    os.close(try openFactory(try partitions_mod.byName(partitions, factory.reserve_name)));
-    return true;
+    return identity.matches(config, compatible);
 }
 
 fn readIdentitySource(fd: c.fd_t, source: *factory.IdentitySource) !void {
@@ -82,8 +78,9 @@ const Targets = struct {
     fn openChecked(partitions: []const Partition, end: u32) !Targets {
         if (end < bootstrap.end(1, false) or end > bootstrap.end(limits.fip, true) or end % layout.peb_size != 0)
             return error.InvalidFlashRange;
-        if (!try detect(partitions)) return error.UnsupportedStockBoard;
+        if (!try detect()) return error.UnsupportedStockBoard;
         const reserve = try partitions_mod.byName(partitions, factory.reserve_name);
+        os.close(try openFactory(reserve));
         if (end > try mtd.offsetOf(reserve.index)) return error.InvalidFlashRange;
 
         var self: Targets = .{ .end = end };

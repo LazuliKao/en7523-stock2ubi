@@ -13,8 +13,7 @@ fn field(config: []const u8, name: []const u8) ?[]const u8 {
     return result;
 }
 
-pub fn matches(config: []const u8, release: []const u8, compatible: []const u8) bool {
-    if (!eql(u8, release, "5.4.55")) return false;
+pub fn matches(config: []const u8, compatible: []const u8) bool {
     var platforms = std.mem.splitScalar(u8, compatible, 0);
     while (platforms.next()) |item| {
         if (eql(u8, item, "econet,en7523")) break;
@@ -22,8 +21,5 @@ pub fn matches(config: []const u8, release: []const u8, compatible: []const u8) 
 
     if (!eql(u8, field(config, "Manufacturer") orelse return false, "H3CT")) return false;
     const model = field(config, "ModelName") orelse return false;
-    if (eql(u8, model, "HL202-DU-C")) return true;
-    // The audited -C stock V1.0.29 image uses the shorter family name.
-    return eql(u8, model, "HL202-DU") and
-        eql(u8, field(config, "InternalVersion") orelse return false, "V100R001B07D006SP1202");
+    return eql(u8, model, "HL202-DU-C") or eql(u8, model, "HL202-DU");
 }
