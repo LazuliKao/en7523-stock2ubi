@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@noble/hashes": "1.8.0",
+    "lzma": "2.3.2",
     "preact": "10.29.8"
   },
   "devDependencies": {

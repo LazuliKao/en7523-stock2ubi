@@ -1,10 +1,11 @@
 import { render } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { Icon, Step } from './components';
 import { readDeviceData, type DeviceData, type Partition } from './device';
 import { FlashStep } from './flash';
 import { ThemePicker } from './theme';
 import { verifiedDownload, type DownloadProgress } from './download';
+import { recoveryNetwork, type RecoveryNetwork } from './recovery-network';
 import './style.css';
 
 const steps = [
@@ -138,14 +139,17 @@ function BackupStep({ partitions, hl202 }: { partitions: Partition[]; hl202: boo
   );
 }
 
-function RecoveryStep() {
+function RecoveryStep({ network, selected }: { network?: RecoveryNetwork; selected: boolean }) {
   return (
     <Step id="recovery" number="03" title="进入 U-Boot Web 恢复">
       <ol class="handoff">
-        <li>直连设备千兆网口，将电脑网卡设为 <code>192.168.1.2/24</code>，再访问 <a href="http://192.168.1.1/">192.168.1.1</a>。</li>
+        <li>直连设备千兆网口，{network ? <>
+          {network.serverip ? <>将电脑网卡设为 <code>{network.serverip}</code>，子网掩码设为 <code>{network.netmask}</code>，</> : <>将电脑网卡设为与设备同网段的可用地址，子网掩码设为 <code>{network.netmask}</code>，</>}
+          再访问 <a href={`http://${network.ipaddr}/`}>{network.ipaddr}</a>。
+        </> : selected ? <>请从所选 U-Boot 确认设备 IP 和子网掩码后访问恢复页面。</>
+          : <>请先选择 U-Boot FIP，以获取恢复页面的网络地址。</>}</li>
         <li>若本页提示 <strong>factory 卷已写入</strong> 且 U-Boot 能挂接 UBI，可直接上传 HL202-DU-C UBI 版 <code>squashfs-sysupgrade.itb</code>。若未自动写入，先在「UBI 管理 → 写入卷」将本机 <code>factory.bin</code> 写入 <strong>factory</strong>，偏移和总大小留空。</li>
-        <li>若 UBI 无法挂接，改用 RAM 安装器初始化；重新初始化时需写入已备份的本机 <code>factory.bin</code>。</li>
-        <li>正式 OpenWrt 启动后，电脑网卡切回 <code>192.168.2.2/24</code>，访问 <a href="http://192.168.2.1/">192.168.2.1</a>。</li>
+        <li>若 UBI 无法挂接，改用 <code>*-initramfs-recovery.bin</code> 初始化；重新初始化时需写入已备份的本机 <code>factory.bin</code>。</li>
       </ol>
     </Step>
   );
@@ -153,6 +157,10 @@ function RecoveryStep() {
 
 function App({ profile, partitions, mode, limits, can_write_factory }: DeviceData) {
   const [plain, setPlain] = useState(false);
+  const [selectedFip, setSelectedFip] = useState(false);
+  const [network, setNetwork] = useState<RecoveryNetwork>();
+  const onFipChange = useCallback((selected: boolean) => { setSelectedFip(selected); setNetwork(undefined); }, []);
+  const onEnvironment = useCallback((entries: string[]) => setNetwork(recoveryNetwork(entries)), []);
   const hl202 = profile === 'hl202_du_c';
 
   function removeTheme() {
@@ -192,8 +200,8 @@ function App({ profile, partitions, mode, limits, can_write_factory }: DeviceDat
           </div>
           <BackupStep partitions={partitions} hl202={hl202} />
           {hl202 && <>
-            <FlashStep mode={mode} limits={limits} can_write_factory={can_write_factory} plain={plain} />
-            <RecoveryStep />
+            <FlashStep mode={mode} limits={limits} can_write_factory={can_write_factory} plain={plain} onFipChange={onFipChange} onEnvironment={onEnvironment} />
+            <RecoveryStep network={network} selected={selectedFip} />
           </>}
         </main>
       </div>

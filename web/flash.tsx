@@ -2,16 +2,18 @@ import type { TargetedSubmitEvent } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { Icon, Step } from './components';
 import type { DeviceData } from './device';
+import { EnvExtractor } from './env-extractor';
 
 const bytes = new Intl.NumberFormat('en-US');
 
-function FilePicker({ id, label, accept, hint, maxSize, plain }: {
+function FilePicker({ id, label, accept, hint, maxSize, plain, onFileChange }: {
   id: string;
   label: string;
   accept: string;
   hint: string;
   maxSize?: number;
   plain: boolean;
+  onFileChange?: (file: File | undefined) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [name, setName] = useState('');
@@ -28,7 +30,11 @@ function FilePicker({ id, label, accept, hint, maxSize, plain }: {
       <label htmlFor={id}>{label}</label>
       <div class="file-picker">
         <input ref={input} id={id} name={id} type="file" accept={accept} aria-describedby={`${id}-help`}
-          title={name || undefined} onChange={event => setName(event.currentTarget.files?.item(0)?.name ?? '')} required />
+          title={name || undefined} onChange={event => {
+            const file = event.currentTarget.files?.item(0) ?? undefined;
+            setName(file?.name ?? '');
+            onFileChange?.(file);
+          }} required />
         {!plain && <span class="file-display" aria-hidden="true">
           <span class="file-action">选择文件</span>
           <span class="file-name" data-selected={name ? '' : undefined}>{name || '未选择文件'}</span>
@@ -41,9 +47,10 @@ function FilePicker({ id, label, accept, hint, maxSize, plain }: {
 
 type Result = { state: 'busy' | 'ok' | 'error'; message: string };
 
-export function FlashStep({ mode, limits, can_write_factory, plain }: Pick<DeviceData, 'mode' | 'limits' | 'can_write_factory'> & { plain: boolean }) {
+export function FlashStep({ mode, limits, can_write_factory, plain, onFipChange, onEnvironment }: Pick<DeviceData, 'mode' | 'limits' | 'can_write_factory'> & { plain: boolean; onFipChange: (selected: boolean) => void; onEnvironment: (entries: string[]) => void }) {
   const [locked, setLocked] = useState(false);
   const [result, setResult] = useState<Result>();
+  const [fipFile, setFipFile] = useState<File>();
   const submitted = useRef(false);
 
   async function submit(event: TargetedSubmitEvent<HTMLFormElement>) {
@@ -80,19 +87,20 @@ export function FlashStep({ mode, limits, can_write_factory, plain }: Pick<Devic
       <p class="message warn"><Icon name="warning" /><span>写入会覆盖原厂引导，并可能覆盖 romfile 和 A 槽头部，请保持通电。完成后设备会自动重启进入 U-Boot Web 恢复。</span></p>
       <p class="message" id="mode">{mode}</p>
       <form id="flash" onSubmit={submit}>
-        <fieldset id="inputs" disabled={!!mode || !limits || locked}>
+        <fieldset id="inputs" disabled={locked}>
           <div class="file-grid">
             <FilePicker id="bl" label="BL1 + BL2" accept=".bin" hint="*bl1-preloader.bin" maxSize={limits?.bl} plain={plain} />
-            <FilePicker id="fip" label="BL31 + U-Boot（FIP）" accept=".fip" hint="*bl31-uboot.fip" maxSize={limits?.fip} plain={plain} />
+            <FilePicker id="fip" label="BL31 + U-Boot（FIP）" accept=".fip" hint="*bl31-uboot.fip" maxSize={limits?.fip} plain={plain} onFileChange={file => { onFipChange(!!file); setFipFile(file); }} />
           </div>
+          <EnvExtractor file={fipFile} onExtract={onEnvironment} />
           {can_write_factory ? <div class="factory-option">
             <label class="factory-switch">
-              <input type="checkbox" role={plain ? undefined : 'switch'} name="write-factory" defaultChecked aria-describedby="factory-help" />
+              <input type="checkbox" role={plain ? undefined : 'switch'} name="write-factory" defaultChecked disabled={!!mode || !limits} aria-describedby="factory-help" />
               自动转换并写入 factory 卷
             </label>
             <small id="factory-help">从本机原厂 reservearea 读取校准，随引导写入新 UBI；原校准分区保持不变。</small>
           </div> : !mode && <p class="message warn factory-option">未检测到可自动转换的原厂校准。若只写入引导，请先确认已保存可手动恢复的本机校准。</p>}
-          <button class="button primary" type="submit"><Icon name="flash" />写入引导并重启</button>
+          <button class="button primary" type="submit" disabled={!!mode || !limits}><Icon name="flash" />写入引导并重启</button>
         </fieldset>
       </form>
       <p class="message" id="result" role="status" data-state={result?.state}>{result?.message}</p>
