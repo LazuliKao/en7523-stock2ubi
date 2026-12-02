@@ -5,14 +5,18 @@ export interface Partition {
 }
 
 export interface DeviceData {
+  profile: 'hl202_du_c' | null;
   mode: string;
   partitions: Partition[];
+  can_write_factory: boolean;
   limits: { bl: number; fip: number } | null;
 }
 
 const previewData: DeviceData = {
+  profile: 'hl202_du_c',
   mode: '前端预览模式，不能刷写设备。请打开设备上运行的工具页面。',
   partitions: [{ index: 0, name: 'bootloader', size: 0x80000 }, { index: 3, name: 'romfile', size: 0x40000 }],
+  can_write_factory: true,
   limits: null,
 };
 

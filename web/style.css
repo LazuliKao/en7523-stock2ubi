@@ -58,6 +58,7 @@ button, input { font: inherit; color: inherit; }
 .theme-menu button:hover { background: var(--hover); }
 .theme-menu button:focus-visible { outline-offset: -2px; }
 .layout { display: grid; grid-template-columns: 184px minmax(0, 1fr); gap: 32px; padding-block: 28px 48px; }
+.layout-backup { grid-template-columns: minmax(0, 1fr); }
 .rail { align-self: start; position: sticky; top: 24px; }
 .rail-label { padding: 0 10px 8px; color: var(--muted); font-size: 12px; font-weight: 600; }
 .rail a { position: relative; display: flex; align-items: center; gap: 8px; margin-bottom: 4px; padding: 8px 10px; border-radius: 4px; color: var(--text); text-decoration: none; }
@@ -65,13 +66,16 @@ button, input { font: inherit; color: inherit; }
 .rail a[aria-current] { background: var(--tint); font-weight: 600; }
 .rail a[aria-current]::before { content: ""; position: absolute; inset-block: 9px; inset-inline-start: 0; width: 3px; border-radius: 2px; background: var(--brand); }
 .rail .icon { width: 16px; height: 16px; color: var(--link); }
-.intro { margin: 0 0 24px; }
-.intro p { color: var(--muted); margin-top: 8px; }
+.intro { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; margin: 0 0 24px; }
+.intro-copy p { color: var(--muted); margin-top: 8px; }
+.about { display: grid; justify-items: end; gap: 4px; margin-inline-start: auto; color: var(--muted); text-align: end; overflow-wrap: anywhere; }
+.about-plain a { color: inherit; font-size: 12px; }
 .card { margin-bottom: 16px; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); box-shadow: var(--shadow); scroll-margin-top: 16px; }
 .card-title { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
 .step { flex: 0 0 auto; display: grid; place-items: center; width: 32px; height: 32px; color: var(--link); background: var(--tint); border-radius: 6px; font-weight: 600; }
 .downloads, .file-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .download { display: flex; flex-direction: column; align-items: start; gap: 8px; padding: 14px; min-width: 0; border: 1px solid var(--line); border-radius: 8px; }
+.download:only-child { grid-column: 1 / -1; }
 .download p { flex: 1; color: var(--muted); }
 .button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 5px 12px; border: 1px solid var(--stroke); border-radius: 4px; background: var(--panel); color: var(--text); font-weight: 600; text-align: center; text-decoration: none; cursor: pointer; }
 .button .icon { width: 16px; height: 16px; }
@@ -81,6 +85,7 @@ button, input { font: inherit; color: inherit; }
 .primary:hover { background: var(--primary-hover); }
 .primary:active { background: var(--primary-active); }
 .button:disabled { color: var(--muted); background: var(--active); cursor: default; }
+.button.locked { color: var(--muted); background: var(--active); touch-action: manipulation; }
 .partition-list { margin-top: 16px; border: 1px solid var(--line); border-radius: 6px; }
 .partition-list summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px; padding: 8px 12px; border-radius: 5px; list-style: none; font-weight: 600; cursor: pointer; }
 .partition-list summary::-webkit-details-marker { display: none; }
@@ -118,7 +123,10 @@ fieldset:disabled { opacity: .7; }
 .file-picker input:not(:disabled), .file-picker input:not(:disabled)::file-selector-button { cursor: pointer; }
 .file-picker input:hover:not(:disabled) + .file-display .file-action { background: var(--active); }
 .file-picker input:focus-visible + .file-display { outline: 2px solid var(--brand); outline-offset: 2px; }
-.file-grid + .button { margin-top: 16px; }
+.file-grid + .button, .factory-option, .factory-option + .button { margin-top: 16px; }
+.factory-option label { display: flex; align-items: center; gap: 8px; width: fit-content; }
+.factory-option input { margin: 0; accent-color: var(--brand); }
+.factory-option small { display: block; margin-top: 4px; color: var(--muted); }
 .handoff { padding-inline-start: 24px; }
 .handoff li { padding-inline-start: 4px; }
 .handoff li + li { margin-top: 8px; }

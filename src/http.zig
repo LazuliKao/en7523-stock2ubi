@@ -10,6 +10,7 @@ pub const Request = struct {
     path: []const u8,
     length: usize = 0,
     bl_length: ?usize = null,
+    write_factory: ?bool = null,
     content_type: []const u8 = "",
     body_prefix: []const u8 = "",
 };
@@ -46,6 +47,9 @@ pub fn parse(bytes: []const u8) !Request {
         } else if (std.ascii.eqlIgnoreCase(key, "X-BL-Length")) {
             if (result.bl_length != null) return error.InvalidRequest;
             result.bl_length = try parseLength(value);
+        } else if (std.ascii.eqlIgnoreCase(key, "X-Write-Factory")) {
+            if (result.write_factory != null) return error.InvalidRequest;
+            result.write_factory = if (eql(u8, value, "1")) true else if (eql(u8, value, "0")) false else return error.InvalidRequest;
         } else if (std.ascii.eqlIgnoreCase(key, "Content-Type")) {
             if (type_seen) return error.InvalidRequest;
             result.content_type = value;

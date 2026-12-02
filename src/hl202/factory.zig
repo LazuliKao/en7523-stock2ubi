@@ -2,6 +2,8 @@ const std = @import("std");
 const flate = std.compress.flate;
 
 pub const size = 0x80000;
+const compact_bob_offset = 0x2000;
+pub const payload_size = compact_bob_offset + @sizeOf(@FieldType(Source, "bob"));
 pub const reserve_name = "reservearea";
 pub const magic_offset = 0x140000;
 pub const magic = "\x21\x43\x34\x12";
@@ -10,20 +12,38 @@ pub const serial_offset = 0x14102c;
 pub const eeprom_offset = 0x4c000;
 pub const bob_offset = 0x1c0400;
 
-pub const Source = struct {
+pub const IdentitySource = struct {
     almac: [0x4000]u8,
     serial: [12]u8,
+};
+
+pub const Identity = struct {
+    serial: []const u8,
+    mac: [6]u8,
+};
+
+pub const Source = struct {
+    identity: IdentitySource,
     eeprom: [0x1000]u8,
     bob: [0xe1]u8,
 };
 
 pub const min_reserve_size = @max(
     magic_offset + magic.len,
-    almac_offset + @sizeOf(@FieldType(Source, "almac")),
-    serial_offset + @sizeOf(@FieldType(Source, "serial")),
+    almac_offset + @sizeOf(@FieldType(IdentitySource, "almac")),
+    serial_offset + @sizeOf(@FieldType(IdentitySource, "serial")),
     eeprom_offset + @sizeOf(@FieldType(Source, "eeprom")),
     bob_offset + @sizeOf(@FieldType(Source, "bob")),
 );
+
+pub fn hasSupportedBob(image: *const [size]u8) bool {
+    // PON-mode word used by the OpenWrt EN7571 driver.
+    const offset = compact_bob_offset + 0x94;
+    return switch (std.mem.readInt(u32, image[offset..][0..4], .little)) {
+        0x07050701, 0xe7050701, 0xa7050701 => true,
+        else => false,
+    };
+}
 
 fn labelMac(text: []const u8) ![6]u8 {
     const tag = "AL-MAC=\"";
@@ -49,38 +69,42 @@ fn parseMac(text: *const [17]u8) ?[6]u8 {
     return mac;
 }
 
-/// Convert the stock V1.0.29 reservearea fields to the HL2-512K layout.
-/// The output buffer is reused for bounded gzip decompression before packing.
-pub fn render(out: *[size]u8, window: *[flate.max_window_len]u8, source: *const Source) !void {
+pub fn parseIdentity(scratch: *[size]u8, window: *[flate.max_window_len]u8, source: *const IdentitySource) !Identity {
     const serial = std.mem.trim(u8, &source.serial, "\x00 ");
     if (serial.len == 0) return error.MissingGponSerial;
     for (serial) |b| if (b < ' ' or b > '~') return error.InvalidGponSerial;
-    for ([_][]const u8{ &source.eeprom, &source.bob }) |field| {
-        if (std.mem.allEqual(u8, field, 0xff) or std.mem.allEqual(u8, field, 0))
-            return error.MissingCalibration;
-    }
 
     const text = if (std.mem.find(u8, &source.almac, "\x1f\x8b\x08")) |at| text: {
         var input: std.Io.Reader = .fixed(source.almac[at..]);
         var gzip: flate.Decompress = .init(&input, .gzip, window);
-        const len = gzip.reader.readSliceShort(out) catch return error.InvalidLabelGzip;
-        if (len == out.len) return error.LabelDataTooLarge;
+        const len = gzip.reader.readSliceShort(scratch) catch return error.InvalidLabelGzip;
+        if (len == scratch.len) return error.LabelDataTooLarge;
         const footer = gzip.container_metadata.gzip;
-        if (footer.count != len or footer.crc != std.hash.Crc32.hash(out[0..len]))
+        if (footer.count != len or footer.crc != std.hash.Crc32.hash(scratch[0..len]))
             return error.InvalidLabelGzip;
-        break :text out[0..len];
+        break :text scratch[0..len];
     } else &source.almac;
-    const mac = try labelMac(text);
+    return .{ .serial = serial, .mac = try labelMac(text) };
+}
+
+/// Convert HL202-DU-C stock reservearea fields to the HL2-512K layout.
+/// The output buffer is reused for bounded gzip decompression before packing.
+pub fn render(out: *[size]u8, window: *[flate.max_window_len]u8, source: *const Source) !void {
+    for ([_][]const u8{ &source.eeprom, &source.bob }) |field| {
+        if (std.mem.allEqual(u8, field, 0xff) or std.mem.allEqual(u8, field, 0))
+            return error.MissingCalibration;
+    }
+    const identity = try parseIdentity(out, window, &source.identity);
 
     @memset(out, 0xff);
     out[0..8].* = "HL2-512K".*;
-    out[0x10..][0..6].* = mac;
-    @memcpy(out[0x20..][0..serial.len], serial);
+    out[0x10..][0..6].* = identity.mac;
+    @memcpy(out[0x20..][0..identity.serial.len], identity.serial);
     for ([_]u8{ 1, 2, 4, 5 }, 0..) |increment, i| {
-        var derived = mac;
+        var derived = identity.mac;
         derived[5] +%= increment;
         out[0x30 + i * 0x10 ..][0..6].* = derived;
     }
     out[0x1000..][0..source.eeprom.len].* = source.eeprom;
-    out[0x2000..][0..source.bob.len].* = source.bob;
+    out[compact_bob_offset..][0..source.bob.len].* = source.bob;
 }

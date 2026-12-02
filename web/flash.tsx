@@ -5,12 +5,13 @@ import type { DeviceData } from './device';
 
 const bytes = new Intl.NumberFormat('en-US');
 
-function FilePicker({ id, label, accept, hint, maxSize }: {
+function FilePicker({ id, label, accept, hint, maxSize, plain }: {
   id: string;
   label: string;
   accept: string;
   hint: string;
   maxSize?: number;
+  plain: boolean;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [name, setName] = useState('');
@@ -28,10 +29,10 @@ function FilePicker({ id, label, accept, hint, maxSize }: {
       <div class="file-picker">
         <input ref={input} id={id} name={id} type="file" accept={accept} aria-describedby={`${id}-help`}
           title={name || undefined} onChange={event => setName(event.currentTarget.files?.item(0)?.name ?? '')} required />
-        <span class="file-display" aria-hidden="true">
+        {!plain && <span class="file-display" aria-hidden="true">
           <span class="file-action">选择文件</span>
           <span class="file-name" data-selected={name ? '' : undefined}>{name || '未选择文件'}</span>
-        </span>
+        </span>}
       </div>
       <small id={`${id}-help`}>{hint}{maxSize && <> · 最大 <span class="size">{bytes.format(maxSize)}</span> 字节</>}</small>
     </div>
@@ -40,7 +41,7 @@ function FilePicker({ id, label, accept, hint, maxSize }: {
 
 type Result = { state: 'busy' | 'ok' | 'error'; message: string };
 
-export function FlashStep({ mode, limits }: Pick<DeviceData, 'mode' | 'limits'>) {
+export function FlashStep({ mode, limits, can_write_factory, plain }: Pick<DeviceData, 'mode' | 'limits' | 'can_write_factory'> & { plain: boolean }) {
   const [locked, setLocked] = useState(false);
   const [result, setResult] = useState<Result>();
   const submitted = useRef(false);
@@ -62,9 +63,10 @@ export function FlashStep({ mode, limits }: Pick<DeviceData, 'mode' | 'limits'>)
     setResult({ state: 'busy', message: '正在上传并写入，请保持设备通电。' });
     try {
       const image = new Blob([bl, fip], { type: 'application/octet-stream' });
-      const response = await fetch('/flash', { method: 'POST', headers: { 'X-BL-Length': String(bl.size) }, body: image });
+      const headers = { 'X-BL-Length': String(bl.size), 'X-Write-Factory': fields.has('write-factory') ? '1' : '0' };
+      const response = await fetch('/flash', { method: 'POST', headers, body: image });
       setResult({ state: response.ok ? 'ok' : 'error', message: await response.text() });
-      if (response.status === 400 || response.status === 409) {
+      if (response.status === 400 || response.status === 409 || response.status === 422) {
         submitted.current = false;
         setLocked(false);
       }
@@ -80,9 +82,13 @@ export function FlashStep({ mode, limits }: Pick<DeviceData, 'mode' | 'limits'>)
       <form id="flash" onSubmit={submit}>
         <fieldset id="inputs" disabled={!!mode || !limits || locked}>
           <div class="file-grid">
-            <FilePicker id="bl" label="BL1 + BL2" accept=".bin" hint="*bl1-preloader.bin" maxSize={limits?.bl} />
-            <FilePicker id="fip" label="BL31 + U-Boot（FIP）" accept=".fip" hint="*bl31-uboot.fip" maxSize={limits?.fip} />
+            <FilePicker id="bl" label="BL1 + BL2" accept=".bin" hint="*bl1-preloader.bin" maxSize={limits?.bl} plain={plain} />
+            <FilePicker id="fip" label="BL31 + U-Boot（FIP）" accept=".fip" hint="*bl31-uboot.fip" maxSize={limits?.fip} plain={plain} />
           </div>
+          {can_write_factory ? <div class="factory-option">
+            <label><input type="checkbox" name="write-factory" defaultChecked aria-describedby="factory-help" /> 自动转换并写入 factory 卷</label>
+            <small id="factory-help">从本机原厂 reservearea 读取校准，随引导写入新 UBI；原校准分区保持不变。</small>
+          </div> : !mode && <p class="message warn factory-option">未检测到可自动转换的原厂校准。若只写入引导，请先确认已保存可手动恢复的本机校准。</p>}
           <button class="button primary" type="submit"><Icon name="flash" />写入引导并重启</button>
         </fieldset>
       </form>

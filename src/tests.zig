@@ -1,7 +1,9 @@
 const std = @import("std");
-const layout = @import("layout.zig");
-const boot = @import("bootstrap.zig");
-const factory = @import("factory.zig");
+const partitions = @import("layout.zig");
+const layout = @import("hl202/layout.zig");
+const boot = @import("hl202/bootstrap.zig");
+const factory = @import("hl202/factory.zig");
+const identity = @import("hl202/identity.zig");
 const http = @import("http.zig");
 const tar = @import("tar.zig");
 const expect = std.testing.expect;
@@ -28,27 +30,40 @@ const stock_mtd = mtd_header ++ "\n" ++
 
 test "parse live MTD numbers, sizes, and names, including sparse and changed layouts" {
     const gpa = std.testing.allocator;
-    const stock = try layout.parseProcMtd(gpa, stock_mtd);
+    const stock = try partitions.parseProcMtd(gpa, stock_mtd);
     defer gpa.free(stock);
     try expectEqual(13, stock.len);
-    try expectEqual(0x420aed, layout.byIndex(stock, 2).?.size);
-    try expectEqual(12, (try layout.byName(stock, "reservearea")).index);
+    try expectEqual(0x420aed, partitions.byIndex(stock, 2).?.size);
+    try expectEqual(12, (try partitions.byName(stock, "reservearea")).index);
 
-    const changed = try layout.parseProcMtd(gpa, mtd_header ++
+    const changed = try partitions.parseProcMtd(gpa, mtd_header ++
         "\r\nmtd8: 00260000 00020000 \"reservearea\"\r\nmtd23: 000a0000 00010000 \"kernel backup\"\r\nmtd31: 00040000 00020000 \"bootloader\"\n");
     defer gpa.free(changed);
     try expectEqual(3, changed.len);
-    try expectEqual(null, layout.byIndex(changed, 0));
-    try expectEqualSlices(u8, "kernel backup", layout.byIndex(changed, 23).?.name);
-    try expectEqual(0x10000, layout.byIndex(changed, 23).?.erase_size);
-    try expectEqual(8, (try layout.byName(changed, "reservearea")).index);
-    try expectError(error.MissingMtdPartition, layout.byName(changed, "romfile"));
+    try expectEqual(null, partitions.byIndex(changed, 0));
+    try expectEqualSlices(u8, "kernel backup", partitions.byIndex(changed, 23).?.name);
+    try expectEqual(0x10000, partitions.byIndex(changed, 23).?.erase_size);
+    try expectEqual(8, (try partitions.byName(changed, "reservearea")).index);
+    try expectError(error.MissingMtdPartition, partitions.byName(changed, "romfile"));
 
-    const ambiguous = try layout.parseProcMtd(gpa, stock_mtd ++ "\nmtd24: 00080000 00020000 \"bootloader\"");
+    const ambiguous = try partitions.parseProcMtd(gpa, stock_mtd ++ "\nmtd24: 00080000 00020000 \"bootloader\"");
     defer gpa.free(ambiguous);
-    try expectError(error.AmbiguousMtdName, layout.byName(ambiguous, "bootloader"));
-    try expectError(error.UnexpectedMtdMap, layout.parseProcMtd(gpa, stock_mtd[0 .. stock_mtd.len - 1]));
-    try expectError(error.UnexpectedMtdMap, layout.parseProcMtd(gpa, stock_mtd ++ "\nmtd0: 00080000 00020000 \"bootloader\""));
+    try expectError(error.AmbiguousMtdName, partitions.byName(ambiguous, "bootloader"));
+    try expectError(error.UnexpectedMtdMap, partitions.parseProcMtd(gpa, stock_mtd[0 .. stock_mtd.len - 1]));
+    try expectError(error.UnexpectedMtdMap, partitions.parseProcMtd(gpa, stock_mtd ++ "\nmtd0: 00080000 00020000 \"bootloader\""));
+}
+
+test "HL202 detection requires both stock model evidence and EN7523 platform" {
+    const stock = "Manufacturer=H3CT\nModelName=HL202-DU\nInternalVersion=V100R001B07D006SP1202\n";
+    const exact = "Manufacturer = H3CT\r\nModelName=HL202-DU-C\r\n";
+    const platform = "econet,en7523";
+    try expect(identity.matches(stock, "5.4.55", platform));
+    try expect(identity.matches(exact, "5.4.55", "h3c,hl202-du-c\x00" ++ platform ++ "\x00"));
+    try expect(!identity.matches("Manufacturer=H3CT\nModelName=HL202-DU\n", "5.4.55", platform));
+    try expect(!identity.matches("Manufacturer=H3CT\nModelName=HM2004-DU\n", "5.4.55", platform));
+    try expect(!identity.matches(exact ++ "ModelName=Other\n", "5.4.55", platform));
+    try expect(!identity.matches(stock, "6.18.55", platform));
+    try expect(!identity.matches(stock, "5.4.55", "econet,en75230"));
 }
 
 test "only map aligned blocks in a contiguous writable prefix" {
@@ -75,18 +90,19 @@ fn get(comptime T: type, data: []const u8, offset: usize) T {
     return std.mem.readInt(T, data[offset..][0..@sizeOf(T)], .big);
 }
 
-fn checkBootstrap(fip_size: usize, expected_fip_blocks: u32, expected_end: u32) !void {
+fn checkBootstrap(fip_size: usize, expected_fip_blocks: u32, expected_end: u32, calibration: ?*const [factory.payload_size]u8) !void {
     const gpa = std.testing.allocator;
     const fip = try gpa.alloc(u8, fip_size);
     defer gpa.free(fip);
     for (fip, 0..) |*b, i| b.* = @truncate(i ^ (i >> 16));
     const peb = try gpa.create([layout.peb_size]u8);
     defer gpa.destroy(peb);
-    try expectEqual(expected_end, boot.end(fip.len));
-    const block_count = boot.blockCount(fip.len);
+    try expectEqual(expected_end, boot.end(fip.len, calibration != null));
+    const block_count = boot.blockCount(fip.len, calibration != null);
     var data_written: usize = 0;
+    var calibration_written: usize = 0;
     for (0..block_count) |i| {
-        boot.render(peb, i, fip, 0x72f31284);
+        boot.render(peb, i, fip, calibration, 0x72f31284);
         try expectEqualSlices(u8, "UBI#", peb[0..4]);
         try expectEqual(0x800, get(u32, peb, 16));
         try expectEqual(0x1000, get(u32, peb, 20));
@@ -109,9 +125,19 @@ fn checkBootstrap(fip_size: usize, expected_fip_blocks: u32, expected_end: u32) 
             try expectEqual(i, get(u32, vid, 12));
             try expectEqual(9, get(u32, data, 0));
             try expectEqualSlices(u8, "fip\x00", data[16..20]);
+            const first_unused: usize = if (calibration != null) 2 else 1;
+            if (calibration != null) {
+                const record = data[172..344];
+                try expectEqual(5, get(u32, record, 0));
+                try expectEqual(1, get(u32, record, 4));
+                try expectEqual(1, record[12]);
+                try expectEqual(7, get(u16, record, 14));
+                try expectEqualSlices(u8, "factory\x00", record[16..24]);
+                try expectEqual(~std.hash.Crc32.hash(record[0..168]), get(u32, record, 168));
+            }
             // The ATF scanner uses this known CRC for unused records.
-            for (1..128) |r| try expectEqual(0xf116c36b, get(u32, data, r * 172 + 168));
-        } else {
+            for (first_unused..128) |r| try expectEqual(0xf116c36b, get(u32, data, r * 172 + 168));
+        } else if (i < 2 + expected_fip_blocks) {
             try expectEqual(2, vid[5]);
             try expectEqual(0, get(u32, vid, 8));
             try expectEqual(i - 2, get(u32, vid, 12));
@@ -122,16 +148,34 @@ fn checkBootstrap(fip_size: usize, expected_fip_blocks: u32, expected_end: u32) 
             try expectEqual(~std.hash.Crc32.hash(data[0..size]), get(u32, vid, 32));
             try expect(std.mem.allEqual(u8, data[size..], 0xff));
             data_written += size;
+        } else {
+            const payload = calibration orelse return error.UnexpectedFactoryBlock;
+            try expectEqual(1, vid[5]);
+            try expectEqual(0, vid[7]);
+            try expectEqual(1, get(u32, vid, 8));
+            try expectEqual(i - 2 - expected_fip_blocks, get(u32, vid, 12));
+            try expect(std.mem.allEqual(u8, vid[16..40], 0));
+            const size = @min(layout.leb_size, payload.len - calibration_written);
+            try expectEqualSlices(u8, payload[calibration_written..][0..size], data[0..size]);
+            try expect(std.mem.allEqual(u8, data[size..], 0xff));
+            calibration_written += size;
         }
     }
     try expectEqual(fip.len, data_written);
+    try expectEqual(if (calibration) |payload| payload.len else 0, calibration_written);
 }
 
 test "render two UBI tables, reconstruct variable FIP sizes and place the EOF block" {
-    try checkBootstrap(layout.leb_size, 1, 0xa0000);
-    try checkBootstrap(layout.leb_size + 1, 2, 0xc0000);
-    try checkBootstrap(450019, 4, 0x100000); // The previously verified pair.
-    try checkBootstrap(boot.max_fip_size, 9, 0x1a0000);
+    try checkBootstrap(layout.leb_size, 1, 0xa0000, null);
+    try checkBootstrap(layout.leb_size + 1, 2, 0xc0000, null);
+    try checkBootstrap(450019, 4, 0x100000, null); // The previously verified pair.
+    try checkBootstrap(boot.max_fip_size, 9, 0x1a0000, null);
+}
+
+test "reserve a dynamic factory volume, store its payload and move EOF after it" {
+    const calibration: [factory.payload_size]u8 = @splat(0x42);
+    try checkBootstrap(450019, 4, 0x120000, &calibration);
+    try checkBootstrap(boot.max_fip_size, 9, 0x1c0000, &calibration);
 }
 
 test "boot pair upload bounds apply independently to both images" {
@@ -150,6 +194,11 @@ test "HTTP uploads require unambiguous framing" {
     try expectEqual(533813, req.length);
     try expectEqual(@as(?usize, 83794), req.bl_length);
     try expectEqualSlices(u8, "application/octet-stream", req.content_type);
+    try expectEqual(null, req.write_factory);
+    try expectEqual(@as(?bool, true), (try http.parse("POST /flash HTTP/1.1\r\nx-write-factory: 1")).write_factory);
+    try expectEqual(@as(?bool, false), (try http.parse("POST /flash HTTP/1.1\r\nX-Write-Factory: 0")).write_factory);
+    try expectError(error.InvalidRequest, http.parse("POST /flash HTTP/1.1\r\nX-Write-Factory: 0\r\nX-Write-Factory: 1"));
+    try expectError(error.InvalidRequest, http.parse("POST /flash HTTP/1.1\r\nX-Write-Factory: true"));
     try expectEqualSlices(u8, "/", (try http.parse("GET /?x=1 HTTP/1.1")).path);
     try expectError(error.InvalidRequest, http.parse("POST /flash HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 1"));
     try expectError(error.InvalidRequest, http.parse("POST /flash HTTP/1.1\r\nX-BL-Length: 1\r\nx-bl-length: 2"));
@@ -184,22 +233,25 @@ test "export a padded stock gzip label and calibration as HL2-512K" {
     const window = try gpa.create([std.compress.flate.max_window_len]u8);
     defer gpa.destroy(window);
     var source: factory.Source = .{
-        .almac = @splat(0xff),
-        .serial = "TEST01234567".*,
+        .identity = .{ .almac = @splat(0xff), .serial = "TEST01234567".* },
         .eeprom = @splat(0x24),
         .bob = @splat(0x75),
     };
-    source.almac[0..gz.len].* = gz;
+    source.identity.almac[0..gz.len].* = gz;
     try factory.render(out, window, &source);
     try expectEqualSlices(u8, "HL2-512K", out[0..8]);
     try expectEqualSlices(u8, "\xa2\x11\x22\x33\x44\xfe", out[0x10..0x16]);
-    try expectEqualSlices(u8, &source.serial, out[0x20..0x2c]);
+    try expectEqualSlices(u8, &source.identity.serial, out[0x20..0x2c]);
     try expectEqualSlices(u8, "\xa2\x11\x22\x33\x44\x00", out[0x40..0x46]);
     try expectEqualSlices(u8, "\xa2\x11\x22\x33\x44\x03", out[0x60..0x66]);
     try expectEqualSlices(u8, &source.eeprom, out[0x1000..0x2000]);
     try expectEqualSlices(u8, &source.bob, out[0x2000..0x20e1]);
     try expect(std.mem.allEqual(u8, out[0x20e1..], 0xff));
+    try expect(!factory.hasSupportedBob(out));
+    source.bob[0x94..0x98].* = "\x01\x07\x05\x07".*;
+    try factory.render(out, window, &source);
+    try expect(factory.hasSupportedBob(out));
 
-    source.almac[gz.len - 8] ^= 1;
+    source.identity.almac[gz.len - 8] ^= 1;
     try expectError(error.InvalidLabelGzip, factory.render(out, window, &source));
 }

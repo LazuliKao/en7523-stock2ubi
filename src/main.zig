@@ -4,21 +4,13 @@ const os = @import("os.zig");
 const http = @import("http.zig");
 const mtd = @import("mtd.zig");
 const layout = @import("layout.zig");
-const bootstrap = @import("bootstrap.zig");
-const factory = @import("factory.zig");
-const tar = @import("tar.zig");
+const hl202 = @import("hl202/stock.zig");
+const backup = @import("backup.zig");
 const eql = std.mem.eql;
 const gpa = std.heap.page_allocator;
 
 const html = @embedFile("index.html");
 const upload_type = "application/octet-stream";
-const max_mtd_text = 16 * 1024;
-const zeroes: [2 * tar.block_size]u8 = @splat(0);
-var buffer: [64 * 1024]u8 = undefined;
-var write_buf: [layout.peb_size]u8 = undefined;
-var upload: [bootstrap.max_bl_size + bootstrap.max_fip_size]u8 = undefined;
-var factory_image: [factory.size]u8 = undefined;
-var factory_window: [std.compress.flate.max_window_len]u8 = undefined;
 
 const Options = struct {
     ip: [4]u8 = @splat(0),
@@ -58,14 +50,19 @@ fn parseOptions(args: std.process.Args) !?Options {
     return opt;
 }
 
-fn preflight(partitions: []const layout.Partition) !void {
-    // Before an upload is available, only check blocks common to all valid sizes.
-    var targets = try mtd.Targets.openChecked(partitions, bootstrap.end(1));
-    targets.close();
+const Profile = enum { hl202_du_c };
+
+fn detectProfile(partitions: []const layout.Partition) ?Profile {
+    const matches = hl202.detect(partitions) catch |err| {
+        std.log.warn("HL202 probe: {s}; using generic MTD mode", .{@errorName(err)});
+        return null;
+    };
+    return if (matches) .hl202_du_c else null;
 }
 
 const Session = struct {
     partitions: []const layout.Partition,
+    profile: ?Profile,
     backup_only: bool,
     preflight_error: ?anyerror = null,
     flash_started: bool = false,
@@ -74,22 +71,32 @@ const Session = struct {
 pub fn main(init: std.process.Init.Minimal) !void {
     const opts = (try parseOptions(init.args)) orelse return;
     if (c.geteuid() != 0) return error.RootRequired;
-    try mtd.validateStock();
-    var mtd_text: [max_mtd_text]u8 = undefined;
+    var mtd_text: [mtd.table_capacity]u8 = undefined;
     const partitions = try mtd.readPartitions(gpa, &mtd_text);
     defer gpa.free(partitions);
+    const profile = detectProfile(partitions);
     if (opts.check) {
-        try preflight(partitions);
-        try lockMemory();
-        std.debug.print("HL202 stock layout, writable MTD geometry and minimum bootstrap range checks passed. The full range is checked after upload. No write was performed.\n", .{});
+        try backup.check(partitions);
+        if (profile) |device| switch (device) {
+            .hl202_du_c => {
+                try hl202.preflight(partitions);
+                try hl202.lockMemory();
+                std.debug.print("HL202-DU-C: MTD read access, writable NAND geometry and minimum bootstrap range checks passed. The full range is checked after upload. No write was performed.\n", .{});
+            },
+        } else std.debug.print("Generic MTD: {d} partition device(s) opened read-only. No migration profile detected.\n", .{partitions.len});
         return;
     }
 
-    var session: Session = .{ .partitions = partitions, .backup_only = opts.backup_only };
-    if (!opts.backup_only) preflight(partitions) catch |err| {
-        session.preflight_error = err;
-        std.log.err("flash preflight: {s}; backups are available", .{@errorName(err)});
-    };
+    var session: Session = .{ .partitions = partitions, .profile = profile, .backup_only = opts.backup_only };
+    if (profile) |device| {
+        std.log.info("detected migration profile: {s}", .{@tagName(device)});
+        if (!opts.backup_only) switch (device) {
+            .hl202_du_c => hl202.preflight(partitions) catch |err| {
+                session.preflight_error = err;
+                std.log.err("flash preflight: {s}; backups are available", .{@errorName(err)});
+            },
+        };
+    } else std.log.info("generic MTD backup mode ({d} partitions)", .{partitions.len});
 
     const listener = try http.listener(opts.ip, opts.port);
     defer os.close(listener);
@@ -132,18 +139,31 @@ fn serve(fd: c.fd_t, session: *Session) !bool {
         if (eql(u8, path, "/")) {
             try serveIndex(fd, session);
         } else if (eql(u8, path, "/factory.bin")) {
-            prepareFactory(session.partitions) catch |err| {
+            const profile = session.profile orelse {
+                try http.reply(fd, "404 Not Found", "当前设备不支持校准数据导出。\n");
+                return false;
+            };
+            const image = (switch (profile) {
+                .hl202_du_c => hl202.prepareFactory(session.partitions),
+            }) catch |err| {
                 std.log.err("factory export: {s}", .{@errorName(err)});
                 try http.reply(fd, "500 Internal Server Error", "无法从原厂 reservearea 生成 factory.bin。请下载原始分区并查看设备日志。\n");
                 return false;
             };
-            try http.head(fd, "200 OK", upload_type, factory.size, "factory.bin");
-            try os.sendAll(fd, &factory_image);
+            try http.head(fd, "200 OK", upload_type, image.len, "factory.bin");
+            try os.sendAll(fd, image);
         } else if (eql(u8, path, "/backup.tar")) {
             if (session.flash_started) {
                 try http.reply(fd, "409 Conflict", "已开始写入，本次运行中不再提供原厂备份。\n");
             } else {
-                try backupAll(fd, session.partitions);
+                var name_buf: [40]u8 = undefined;
+                const name = if (session.profile) |device| switch (device) {
+                    .hl202_du_c => hl202.backupName(&name_buf, session.partitions) catch |err| name: {
+                        std.log.warn("backup filename: {s}; using fallback name", .{@errorName(err)});
+                        break :name "hl202-stock-backup.tar";
+                    },
+                } else "mtd-backup.tar";
+                try backup.all(fd, session.partitions, name);
             }
         } else if (std.mem.startsWith(u8, path, "/backup/")) {
             const index = std.fmt.parseInt(u32, path["/backup/".len..], 10) catch null;
@@ -153,11 +173,14 @@ fn serve(fd: c.fd_t, session: *Session) !bool {
             } else if (session.flash_started) {
                 try http.reply(fd, "409 Conflict", "已开始写入，本次运行中不再提供原厂备份。\n");
             } else {
-                try backupOne(fd, partition.?);
+                try backup.one(fd, partition.?);
             }
         } else try http.reply(fd, "404 Not Found", "页面不存在。\n");
     } else if (eql(u8, request.method, "POST") and eql(u8, path, "/flash")) {
-        return flashRequest(fd, session, request);
+        if (session.profile) |profile| return switch (profile) {
+            .hl202_du_c => flashHl202(fd, session, request),
+        };
+        try http.reply(fd, "404 Not Found", "当前设备没有可用的刷写配置。\n");
     } else if (eql(u8, request.method, "GET") or eql(u8, request.method, "POST")) {
         try http.reply(fd, "404 Not Found", "页面不存在。\n");
     } else try http.reply(fd, "405 Method Not Allowed", "不支持此请求。\n");
@@ -173,12 +196,25 @@ fn serveIndex(fd: c.fd_t, session: *const Session) !void {
         @errorName(err)
     else
         "";
+    const can_write_factory = mode.len == 0 and if (session.profile) |profile| switch (profile) {
+        .hl202_du_c => available: {
+            _ = hl202.prepareAutomaticFactory(session.partitions) catch |err| {
+                std.log.warn("automatic factory unavailable: {s}", .{@errorName(err)});
+                break :available false;
+            };
+            break :available true;
+        },
+    } else false;
     var data: std.Io.Writer.Allocating = .init(gpa);
     defer data.deinit();
     try std.json.Stringify.value(.{
+        .profile = session.profile,
         .mode = mode,
         .partitions = session.partitions,
-        .limits = .{ .bl = bootstrap.max_bl_size, .fip = bootstrap.max_fip_size },
+        .can_write_factory = can_write_factory,
+        .limits = if (session.profile) |profile| switch (profile) {
+            .hl202_du_c => hl202.limits,
+        } else null,
     }, .{}, &data.writer);
     const json = data.written();
     // Kernel partition names are data, including any '<' inside a script block.
@@ -200,119 +236,45 @@ fn serveIndex(fd: c.fd_t, session: *const Session) !void {
     try os.sendAll(fd, html[at + placeholder.len ..]);
 }
 
-fn nameFor(out: *[80]u8, partition: layout.Partition) ![]const u8 {
-    // Keep the kernel label in the UI; only use filename-safe characters in TAR and HTTP.
-    var safe: [60]u8 = undefined;
-    const n = @min(safe.len, partition.name.len);
-    for (safe[0..n], partition.name[0..n]) |*dest, ch|
-        dest.* = if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-' or ch == '_') ch else '_';
-    return std.fmt.bufPrint(out, "mtd{d:0>2}-{s}.bin", .{ partition.index, safe[0..n] });
-}
-
-fn streamPartition(fd: c.fd_t, source: c.fd_t, size: usize) !void {
-    var left = size;
-    while (left != 0) {
-        const chunk = buffer[0..@min(left, buffer.len)];
-        try os.readExact(source, chunk);
-        try os.sendAll(fd, chunk);
-        left -= chunk.len;
-    }
-}
-
-fn backupOne(fd: c.fd_t, partition: layout.Partition) !void {
-    const source = try mtd.open(partition.index, false);
-    defer os.close(source);
-    var name_buf: [80]u8 = undefined;
-    try http.head(fd, "200 OK", upload_type, partition.size, try nameFor(&name_buf, partition));
-    try streamPartition(fd, source, partition.size);
-}
-
-fn prepareFactory(partitions: []const layout.Partition) !void {
-    const fd = try mtd.openFactory(try layout.byName(partitions, factory.reserve_name));
-    defer os.close(fd);
-    var source: factory.Source = undefined;
-    try mtd.readAt(fd, factory.almac_offset, &source.almac);
-    try mtd.readAt(fd, factory.serial_offset, &source.serial);
-    try mtd.readAt(fd, factory.eeprom_offset, &source.eeprom);
-    try mtd.readAt(fd, factory.bob_offset, &source.bob);
-    try factory.render(&factory_image, &factory_window, &source);
-}
-
-fn backupAll(fd: c.fd_t, partitions: []const layout.Partition) !void {
-    const sources = try gpa.alloc(c.fd_t, partitions.len);
-    defer gpa.free(sources);
-    @memset(sources, -1);
-    defer for (sources) |source| {
-        if (source >= 0) os.close(source);
-    };
-    var len: u64 = zeroes.len;
-    for (partitions, sources) |p, *source| {
-        len += tar.block_size + @as(u64, p.size) + tar.padding(p.size);
-        source.* = try mtd.open(p.index, false);
-    }
-    try http.head(fd, "200 OK", "application/x-tar", len, "hl202-stock-backup.tar");
-    for (partitions, sources) |p, source| {
-        var name_buf: [80]u8 = undefined;
-        const h = tar.header(try nameFor(&name_buf, p), p.size);
-        try os.sendAll(fd, &h);
-        try streamPartition(fd, source, p.size);
-        try os.sendAll(fd, zeroes[0..tar.padding(p.size)]);
-    }
-    try os.sendAll(fd, &zeroes);
-    std.log.info("all {d} stock partitions streamed", .{partitions.len});
-}
-
-fn flashRequest(fd: c.fd_t, session: *Session, request: http.Request) !bool {
+fn flashHl202(fd: c.fd_t, session: *Session, request: http.Request) !bool {
     if (session.backup_only or session.preflight_error != null or session.flash_started) {
         try http.reply(fd, "409 Conflict", "当前状态不可刷写，请查看页面和 Telnet 日志。\n");
         return false;
     }
     const bl_length = request.bl_length orelse 0;
-    if (!bootstrap.validUploadSize(bl_length, request.length) or !eql(u8, request.content_type, upload_type)) {
+    if (!hl202.validUploadSize(bl_length, request.length) or !eql(u8, request.content_type, upload_type)) {
         try http.reply(fd, "400 Bad Request", "BL1+BL2 / FIP 上传大小或类型错误。\n");
         return false;
     }
-    const body = upload[0..request.length];
+    const body = hl202.upload[0..request.length];
     @memcpy(body[0..request.body_prefix.len], request.body_prefix);
     try os.readExact(fd, body[request.body_prefix.len..]);
-    install(session, body[0..bl_length], body[bl_length..]) catch |err| {
+    const write_factory = request.write_factory orelse false;
+    hl202.install(gpa, body[0..bl_length], body[bl_length..], write_factory, &session.flash_started) catch |err| {
         if (session.flash_started) std.log.err("NAND may be partially programmed; keep the device powered", .{});
-        try reportFlashError(fd, err);
+        try reportFlashError(fd, err, session.flash_started);
         return false;
     };
+    if (write_factory) std.log.info("converted factory volume verified", .{});
     std.log.info("bootstrap and first eraseblock verified; rebooting into U-Boot", .{});
-    http.reply(fd, "200 OK", "引导区已写入并读回校验，即将重启。\n请将电脑直连千兆口的网卡改为 192.168.1.2/24，访问 http://192.168.1.1/。\n首次启动正式 OpenWrt 前，请按下方步骤写入本机 factory.bin。\n") catch |err|
+    const handoff = "即将重启。请将电脑直连千兆口的网卡改为 192.168.1.2/24，访问 http://192.168.1.1/。\n";
+    const message = if (write_factory)
+        "引导区和本机 factory 卷已写入并读回校验。\n" ++ handoff ++ "若 UBI 正常挂接，可直接上传匹配的 OpenWrt 固件，无需再上传 factory.bin。\n"
+    else
+        "引导区已写入并读回校验。\n" ++ handoff ++ "首次启动正式 OpenWrt 前，请按下方步骤写入本机 factory.bin。\n";
+    http.reply(fd, "200 OK", message) catch |err|
         std.log.err("flash result response: {s}", .{@errorName(err)});
     return true;
 }
 
-fn reportFlashError(fd: c.fd_t, err: anyerror) !void {
+fn reportFlashError(fd: c.fd_t, err: anyerror, started: bool) !void {
     std.log.err("flash: {s}", .{@errorName(err)});
-    var buf: [192]u8 = undefined;
-    try http.reply(fd, "500 Internal Server Error", try std.fmt.bufPrint(&buf, "刷写失败：{s}。详情见 Telnet 日志。\n", .{@errorName(err)}));
-}
-
-fn install(session: *Session, bl: []const u8, fip: []const u8) !void {
-    var mtd_text: [max_mtd_text]u8 = undefined;
-    const partitions = try mtd.readPartitions(gpa, &mtd_text);
-    defer gpa.free(partitions);
-    var targets = try mtd.Targets.openChecked(partitions, bootstrap.end(fip.len));
-    defer targets.close();
-    var seq: u32 = 0;
-    try os.random(std.mem.asBytes(&seq));
-    seq = @max(seq, 1);
-    try lockMemory();
-    session.flash_started = true;
-    for (0..bootstrap.blockCount(fip.len)) |i| {
-        bootstrap.render(&write_buf, i, fip, seq);
-        try targets.writeVerify(@intCast((1 + i) * layout.peb_size), &write_buf);
-    }
-    @memset(&write_buf, 0xff);
-    @memcpy(write_buf[0..bl.len], bl);
-    try targets.writeVerify(0, &write_buf);
-}
-
-fn lockMemory() !void {
-    // Keep the binary and flash workspace resident across erasure of the old boot path.
-    _ = try os.check("mlockall", c.mlockall(.{ .CURRENT = true }));
+    if (err == error.FactoryConversionFailed)
+        return http.reply(fd, "422 Unprocessable Content", "原厂校准数据无法自动转换，未写入 NAND。请检查 Telnet 日志并确认已保存本机校准数据。\n");
+    var buf: [256]u8 = undefined;
+    const message = if (started)
+        try std.fmt.bufPrint(&buf, "刷写失败：{s}。详情见 Telnet 日志。\n", .{@errorName(err)})
+    else
+        try std.fmt.bufPrint(&buf, "刷写检查失败：{s}。未写入 NAND，详情见 Telnet 日志。\n", .{@errorName(err)});
+    try http.reply(fd, if (started) "500 Internal Server Error" else "422 Unprocessable Content", message);
 }

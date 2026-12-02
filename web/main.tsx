@@ -1,5 +1,5 @@
 import { render } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { Icon, Step } from './components';
 import { readDeviceData, type DeviceData, type Partition } from './device';
 import { FlashStep } from './flash';
@@ -32,29 +32,59 @@ function StepNav() {
   );
 }
 
-function Download({ href, title, description, label }: {
+const focusLink = (link: HTMLAnchorElement | null) => link?.focus();
+type BackupChoice = 'requested' | 'skipped';
+
+function Download({ href, title, description, label, onLockedClick, focusOnUnlock, onClick }: {
   href: string;
   title: string;
   description: string;
   label: string;
+  onLockedClick?: () => void;
+  focusOnUnlock?: boolean;
+  onClick?: () => void;
 }) {
+  const action = <><Icon name="download" />{label}</>;
   return (
     <div class="download">
       <strong>{title}</strong>
-      <p>{description}</p>
-      <a class="button" href={href}><Icon name="download" />{label}</a>
+      <p aria-live="polite">{description}</p>
+      {onLockedClick
+        ? <button class="button locked" type="button" onClick={onLockedClick}
+            onKeyDown={event => {
+              if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+            }}>{action}</button>
+        : <a class="button" href={href} download="" onClick={onClick} ref={focusOnUnlock ? focusLink : undefined}>{action}</a>}
     </div>
   );
 }
 
-function BackupStep({ partitions }: { partitions: Partition[] }) {
+function BackupStep({ partitions, hl202 }: { partitions: Partition[]; hl202: boolean }) {
+  const [choice, setChoice] = useState<BackupChoice | null>(null);
+  const clicks = useRef({ count: 0, started: 0 });
+  const tapLocked = () => {
+    const now = performance.now();
+    const taps = clicks.current;
+    if (!taps.count || now - taps.started > 2000) {
+      taps.started = now;
+      taps.count = 0;
+    }
+    if (++taps.count === 5) setChoice('skipped');
+  };
+
   return (
-    <Step id="backup" number="01" title="下载原厂备份">
+    <Step id="backup" number="01" title={hl202 ? '下载原厂备份' : '下载 MTD 分区备份'}>
       <div class="downloads">
-        <Download href="/backup.tar" title="原厂分区备份"
-          description={`全部 ${partitions.length} 个 MTD 分区，包含本机出厂数据和配置。`} label="下载备份（TAR）" />
-        <Download href="/factory.bin" title="本机校准数据"
-          description="刷引导前保存本机的 MAC 和校准数据（512 KiB）。" label="下载 factory.bin" />
+        <Download href="/backup.tar" title={hl202 ? '原厂分区备份' : '完整 MTD 备份'}
+          description={hl202 ? `全部 ${partitions.length} 个 MTD 分区，包含本机出厂数据和配置。`
+            : `按设备分区表导出全部 ${partitions.length} 个 MTD 分区。`} label="下载备份（TAR）"
+          onClick={hl202 ? () => setChoice('requested') : undefined} />
+        {hl202 && <Download href="/factory.bin" title="本机校准数据" onLockedClick={choice ? undefined : tapLocked}
+          focusOnUnlock={choice === 'skipped'}
+          description={choice === 'requested' ? '刷引导前保存本机的 MAC 和校准数据（512 KiB）。'
+            : choice === 'skipped' ? '已跳过 TAR 备份步骤，可以下载本机校准数据（512 KiB）。'
+            : '请先点击「下载备份（TAR）」，再下载本机校准数据。'}
+          label="下载 factory.bin" />}
       </div>
       <details class="partition-list">
         <summary>单独下载各分区 <Icon name="chevron" /></summary>
@@ -62,7 +92,7 @@ function BackupStep({ partitions }: { partitions: Partition[] }) {
           <table>
             <thead><tr><th scope="col">MTD</th><th scope="col">分区</th><th scope="col">字节数</th><th scope="col">操作</th></tr></thead>
             <tbody>{partitions.map(({ index, name, size }) => (
-              <tr key={index}><td>mtd{index}</td><td>{name}</td><td>{size}</td><td><a href={`/backup/${index}`}>下载</a></td></tr>
+              <tr key={index}><td>mtd{index}</td><td>{name}</td><td>{size}</td><td><a href={`/backup/${index}`} download="">下载</a></td></tr>
             ))}</tbody>
           </table>
         </div>
@@ -76,32 +106,58 @@ function RecoveryStep() {
     <Step id="recovery" number="03" title="进入 U-Boot Web 恢复">
       <ol class="handoff">
         <li>直连设备千兆网口，将电脑网卡设为 <code>192.168.1.2/24</code>，再访问 <a href="http://192.168.1.1/">192.168.1.1</a>。</li>
-        <li>如果「UBI 管理 → 写入卷」里有 <strong>factory</strong>，选中它并上传本机 <code>factory.bin</code>，偏移和总大小留空。等写入成功后再上传 HL202-DU-C UBI 版 <code>squashfs-sysupgrade.itb</code>。若 UBI 无法挂接，改用 RAM 安装器初始化，并在 RAM 阶段写入同一个 <code>factory.bin</code>。</li>
+        <li>若本页提示 <strong>factory 卷已写入</strong> 且 U-Boot 能挂接 UBI，可直接上传 HL202-DU-C UBI 版 <code>squashfs-sysupgrade.itb</code>。若未自动写入，先在「UBI 管理 → 写入卷」将本机 <code>factory.bin</code> 写入 <strong>factory</strong>，偏移和总大小留空。</li>
+        <li>若 UBI 无法挂接，改用 RAM 安装器初始化；重新初始化时需写入已备份的本机 <code>factory.bin</code>。</li>
         <li>正式 OpenWrt 启动后，电脑网卡切回 <code>192.168.2.2/24</code>，访问 <a href="http://192.168.2.1/">192.168.2.1</a>。</li>
       </ol>
     </Step>
   );
 }
 
-function App({ partitions, mode, limits }: DeviceData) {
+function App({ profile, partitions, mode, limits, can_write_factory }: DeviceData) {
+  const [plain, setPlain] = useState(false);
+  const hl202 = profile === 'hl202_du_c';
+
+  function removeTheme() {
+    document.querySelectorAll('style, link[rel~="stylesheet"]').forEach(sheet => sheet.remove());
+    delete document.documentElement.dataset.theme;
+    setPlain(true);
+  }
+
   return (
     <>
       <header class="bar">
         <div class="bar-inner">
           <span class="identity"><Icon name="device" />en7523-stock2ubi</span>
-          <ThemePicker />
+          {!plain && <ThemePicker />}
         </div>
       </header>
-      <div class="layout">
-        <StepNav />
+      <div class={hl202 ? 'layout' : 'layout layout-backup'}>
+        {hl202 && <StepNav />}
         <main>
           <div class="intro">
-            <h1>HL202-DU-C 原厂 → OpenWrt</h1>
-            <p>先备份本机数据，再刷入 U-Boot，并在恢复网页中完成安装。</p>
+            <div class="intro-copy">
+              <h1>{hl202 ? 'HL202-DU-C 原厂 → OpenWrt' : '通用 MTD 备份'}</h1>
+              <p>{hl202 ? '先备份本机数据，再刷入 U-Boot，并在恢复网页中完成安装。'
+                : '当前设备没有匹配的迁移配置，仅提供只读分区备份。'}</p>
+            </div>
+            <div class="about">
+              <p>项目源码：<a href="https://github.com/LazuliKao/en7523-stock2ubi" target="_blank" rel="noopener noreferrer">LazuliKao/en7523-stock2ubi</a></p>
+              <a class="about-theme" href="https://github.com/LazuliKao/luci-theme-fluent" target="_blank" rel="noopener noreferrer">获取同款 LuCI 主题</a>
+              <p id="plain-style" class="about-plain">
+                {plain ? <small>已切换为原始样式，刷新页面可恢复主题。</small>
+                  : <a href="#plain-style" onClick={event => {
+                    event.preventDefault();
+                    removeTheme();
+                  }}>不喜欢这个主题？</a>}
+              </p>
+            </div>
           </div>
-          <BackupStep partitions={partitions} />
-          <FlashStep mode={mode} limits={limits} />
-          <RecoveryStep />
+          <BackupStep partitions={partitions} hl202={hl202} />
+          {hl202 && <>
+            <FlashStep mode={mode} limits={limits} can_write_factory={can_write_factory} plain={plain} />
+            <RecoveryStep />
+          </>}
         </main>
       </div>
     </>

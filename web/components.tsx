@@ -11,7 +11,7 @@ const paths = {
 };
 
 export function Icon({ name }: { name: keyof typeof paths }) {
-  return <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d={paths[name]} /></svg>;
+  return <svg class="icon" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d={paths[name]} /></svg>;
 }
 
 export function Step({ id, number, title, children }: {

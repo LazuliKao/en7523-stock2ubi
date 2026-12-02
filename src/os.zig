@@ -53,7 +53,16 @@ pub fn sendAll(fd: c.fd_t, buf: []const u8) !void {
 }
 
 pub fn readText(path: [:0]const u8, buf: []u8) ![]const u8 {
+    return (try readTextFile(path, buf, false)) orelse unreachable;
+}
+
+pub fn readOptionalText(path: [:0]const u8, buf: []u8) !?[]const u8 {
+    return readTextFile(path, buf, true);
+}
+
+fn readTextFile(path: [:0]const u8, buf: []u8, optional: bool) !?[]const u8 {
     const rc = c.open(path.ptr, .{ .CLOEXEC = true });
+    if (optional and (c.errno(rc) == .NOENT or c.errno(rc) == .NOTDIR)) return null;
     if (c.errno(rc) != .SUCCESS) std.log.err("opening {s}", .{path});
     const fd = try check("open", rc);
     defer close(fd);
