@@ -61,8 +61,8 @@ function BackupStep({ partitions }: { partitions: Partition[] }) {
         <div class="table-wrap">
           <table>
             <thead><tr><th scope="col">MTD</th><th scope="col">分区</th><th scope="col">字节数</th><th scope="col">操作</th></tr></thead>
-            <tbody>{partitions.map(({ name, size }, index) => (
-              <tr key={name}><td>mtd{index}</td><td>{name}</td><td>{size}</td><td><a href={`/backup/${index}`}>下载</a></td></tr>
+            <tbody>{partitions.map(({ index, name, size }) => (
+              <tr key={index}><td>mtd{index}</td><td>{name}</td><td>{size}</td><td><a href={`/backup/${index}`}>下载</a></td></tr>
             ))}</tbody>
           </table>
         </div>

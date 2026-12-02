@@ -2,6 +2,9 @@ const std = @import("std");
 const flate = std.compress.flate;
 
 pub const size = 0x80000;
+pub const reserve_name = "reservearea";
+pub const magic_offset = 0x140000;
+pub const magic = "\x21\x43\x34\x12";
 pub const almac_offset = 0x80000;
 pub const serial_offset = 0x14102c;
 pub const eeprom_offset = 0x4c000;
@@ -13,6 +16,14 @@ pub const Source = struct {
     eeprom: [0x1000]u8,
     bob: [0xe1]u8,
 };
+
+pub const min_reserve_size = @max(
+    magic_offset + magic.len,
+    almac_offset + @sizeOf(@FieldType(Source, "almac")),
+    serial_offset + @sizeOf(@FieldType(Source, "serial")),
+    eeprom_offset + @sizeOf(@FieldType(Source, "eeprom")),
+    bob_offset + @sizeOf(@FieldType(Source, "bob")),
+);
 
 fn labelMac(text: []const u8) ![6]u8 {
     const tag = "AL-MAC=\"";

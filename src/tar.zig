@@ -2,8 +2,8 @@ const std = @import("std");
 
 pub const block_size = 512;
 
-pub fn paddedSize(size: usize) usize {
-    return std.mem.alignForward(usize, size, block_size);
+pub fn padding(size: usize) usize {
+    return (block_size - size % block_size) % block_size;
 }
 
 fn octal(field: []u8, value: usize) void {

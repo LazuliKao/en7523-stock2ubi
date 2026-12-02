@@ -13,8 +13,8 @@ H3C HL202-DU-C 从原厂固件迁移到 OpenWrt UBI 的一次性工具。工具�
    ```
 
    `--check` 只检查原厂布局和最小引导区，不写入；上传后会检查实际写入范围。只需备份时可用 `--backup-only` 启动。
-2. 打开 `http://<原厂设备 IP>:3333/`，下载完整分区备份及**本机的 `factory.bin`（512 KiB）**。后者包含 MAC、GPON 序列号和校准数据。
-3. 在页面上传同一套 **HL202-DU-C UBI** 引导镜像：`*bl1-preloader.bin`（最大 128 KiB）和 `*bl31-uboot.fip`（最大 1 MiB）。刷写期间保持通电，成功后设备自动重启。
+2. 打开 `http://<原厂设备 IP>:3333/`，下载完整分区备份及**本机的 `factory.bin`（512 KiB）**。备份列表来自设备的 `/proc/mtd`，`factory.bin` 从实际 `reservearea` 导出，包含 MAC、GPON 序列号和校准数据。
+3. 在页面上传同一套 **HL202-DU-C UBI** 引导镜像：`*bl1-preloader.bin`（上传上限 128 KiB）和 `*bl31-uboot.fip`（上传上限 1 MiB）。工具按实际 MTD 偏移和几何检查引导写入范围。刷写期间保持通电，成功后设备自动重启。
 4. 电脑直连设备**千兆网口**，设为 `192.168.1.2/24`，打开 `http://192.168.1.1/`。在 **UBI 管理 → 写入卷** 选择 `factory`，上传本机的 `factory.bin`，偏移和总大小留空。写入成功后，再上传匹配的 `*squashfs-sysupgrade.itb`。若无法挂接 UBI，先通过 `/initramfs.html` 启动配套 RAM 安装器初始化 UBI，并在该阶段写入同一份 `factory.bin`。
 5. OpenWrt 启动后，将电脑切回 `192.168.2.2/24`，访问 `http://192.168.2.1/`。
 

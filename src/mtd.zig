@@ -3,6 +3,7 @@ const c = std.c;
 const os = @import("os.zig");
 const layout = @import("layout.zig");
 const bootstrap = @import("bootstrap.zig");
+const factory = @import("factory.zig");
 
 const Info = extern struct {
     kind: u8,
@@ -52,48 +53,64 @@ pub fn readAt(fd: c.fd_t, offset: u32, data: []u8) !void {
 }
 
 pub fn validateStock() !void {
-    var buf: [4096]u8 = undefined;
+    var buf: [256]u8 = undefined;
     const release = try os.readText("/proc/sys/kernel/osrelease", &buf);
     if (!std.mem.eql(u8, release, "5.4.55")) return error.UnsupportedStockKernel;
     const compatible = try os.readText("/proc/device-tree/compatible", &buf);
     if (!std.mem.eql(u8, compatible, "econet,en7523")) return error.UnsupportedBoard;
-    try layout.validateProcMtd(try os.readText("/proc/mtd", &buf));
+}
 
-    const fd = try open(layout.reserve, false);
-    defer os.close(fd);
-    var magic: [4]u8 = undefined;
-    try readAt(fd, 0x140000, &magic);
-    if (!std.mem.eql(u8, &magic, "\x21\x43\x34\x12")) return error.UnknownStockFactoryLayout;
+pub fn readPartitions(gpa: std.mem.Allocator, buf: []u8) ![]layout.Partition {
+    return layout.parseProcMtd(gpa, try os.readText("/proc/mtd", buf));
+}
+
+fn offsetOf(index: u32) !u32 {
+    var path_buf: [80]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buf, "/sys/class/mtd/mtd{d}/offset", .{index}, 0);
+    var buf: [64]u8 = undefined;
+    const text = try os.readText(path, &buf);
+    return std.fmt.parseInt(u32, text, 0) catch error.InvalidMtdOffset;
+}
+
+pub fn openFactory(partition: layout.Partition) !c.fd_t {
+    if (partition.size < factory.min_reserve_size) return error.UnknownStockFactoryLayout;
+    const fd = try open(partition.index, false);
+    errdefer os.close(fd);
+    var magic: [factory.magic.len]u8 = undefined;
+    try readAt(fd, factory.magic_offset, &magic);
+    if (!std.mem.eql(u8, &magic, factory.magic)) return error.UnknownStockFactoryLayout;
+    return fd;
 }
 
 pub const Targets = struct {
     end: u32,
-    fds: [layout.devices.len]c.fd_t = @splat(-1),
+    map: layout.FlashMap = .{},
+    fds: [layout.write_parents.len]c.fd_t = @splat(-1),
 
-    pub fn openChecked(end: u32) !Targets {
+    pub fn openChecked(partitions: []const layout.Partition, end: u32) !Targets {
         if (end < bootstrap.end(1) or end > bootstrap.end(bootstrap.max_fip_size) or end % layout.peb_size != 0)
             return error.InvalidFlashRange;
         try validateStock();
+        const reserve = try layout.byName(partitions, factory.reserve_name);
+        os.close(try openFactory(reserve));
+        if (end > try offsetOf(reserve.index)) return error.InvalidFlashRange;
+
         var self: Targets = .{ .end = end };
         errdefer self.close();
-        for (layout.devices, &self.fds) |dev, *fd| {
-            var path_buf: [80]u8 = undefined;
-            const path = try std.mem.printSentinel(&path_buf, "/sys/class/mtd/mtd{d}/offset", .{dev.index}, 0);
-            var buf: [64]u8 = undefined;
-            const text = try os.readText(path, &buf);
-            if ((std.fmt.parseInt(u32, text, 0) catch return error.MtdOffsetMismatch) != dev.base)
-                return error.MtdOffsetMismatch;
-
-            fd.* = try open(dev.index, true);
+        for (layout.write_parents, &self.fds) |name, *fd| {
+            if (self.map.covered >= end) break;
+            const partition = try layout.byName(partitions, name);
+            try self.map.append(try offsetOf(partition.index), partition.size);
+            fd.* = try open(partition.index, true);
             const m = try info(fd.*);
-            if (m.kind != 4 or m.size != layout.partitions[dev.index].size or m.erase_size != layout.peb_size or
+            if (m.kind != 4 or m.size != partition.size or m.erase_size != partition.erase_size or m.erase_size != layout.peb_size or
                 m.write_size != layout.page_size or m.oob_size != layout.oob_size)
                 return error.UnexpectedNandGeometry;
             if ((m.flags & 0x400) == 0) return error.MtdNotWritable;
         }
         var abs: u32 = 0;
         while (abs < end) : (abs += layout.peb_size) {
-            const block = layout.blockAt(abs) orelse return error.InvalidFlashRange;
+            const block = self.map.blockAt(abs) orelse return error.InvalidFlashRange;
             var offset: i64 = block.offset;
             const rc = try os.check("MEMGETBADBLOCK", c.ioctl(self.fds[block.device], ioc(1, 11, i64), &offset));
             if (rc != 0) return error.BadBlockInBootstrap;
@@ -108,9 +125,9 @@ pub const Targets = struct {
         }
     }
 
-    pub fn writeVerify(self: Targets, abs: u32, data: *const [layout.peb_size]u8) !void {
+    pub fn writeVerify(self: *const Targets, abs: u32, data: *const [layout.peb_size]u8) !void {
         if (abs >= self.end) return error.InvalidFlashRange;
-        const block = layout.blockAt(abs) orelse return error.InvalidFlashRange;
+        const block = self.map.blockAt(abs) orelse return error.InvalidFlashRange;
         const fd = self.fds[block.device];
         std.log.info("programming NAND offset 0x{x:0>8}", .{abs});
         var erase: Erase = .{ .start = block.offset, .length = layout.peb_size };

@@ -73,7 +73,7 @@ pub fn receive(fd: c.fd_t, buf: *[max_header]u8) !Request {
     return error.HeaderTooLarge;
 }
 
-pub fn head(fd: c.fd_t, status: []const u8, content_type: []const u8, len: usize, filename: ?[]const u8) !void {
+pub fn head(fd: c.fd_t, status: []const u8, content_type: []const u8, len: u64, filename: ?[]const u8) !void {
     var buf: [1024]u8 = undefined;
     const prefix = try std.fmt.bufPrint(&buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n" ++
         "Connection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n" ++

@@ -9,8 +9,8 @@ const expectEqual = std.testing.expectEqual;
 const expectError = std.testing.expectError;
 const expectEqualSlices = std.testing.expectEqualSlices;
 
-const stock_mtd =
-    \\dev:    size   erasesize  name
+const mtd_header = "dev:    size   erasesize  name";
+const stock_mtd = mtd_header ++ "\n" ++
     \\mtd0: 00080000 00020000 "bootloader"
     \\mtd1: 00040000 00020000 "romfile"
     \\mtd2: 00420aed 00020000 "kernel"
@@ -26,22 +26,49 @@ const stock_mtd =
     \\mtd12: 00240000 00020000 "reservearea"
 ;
 
-test "recognize the complete stock map and reject truncated or changed maps" {
-    try layout.validateProcMtd(stock_mtd);
-    try expectError(error.UnexpectedMtdMap, layout.validateProcMtd(stock_mtd[0 .. stock_mtd.len - 1]));
-    try expectError(error.UnexpectedMtdMap, layout.validateProcMtd(stock_mtd ++ "\nmtd13: 00100000 00020000 \"another\""));
-    try expectError(error.UnexpectedMtdMap, layout.validateProcMtd(stock_mtd ++ "\nmtd0: 00080000 00020000 \"bootloader\""));
+test "parse live MTD numbers, sizes, and names, including sparse and changed layouts" {
+    const gpa = std.testing.allocator;
+    const stock = try layout.parseProcMtd(gpa, stock_mtd);
+    defer gpa.free(stock);
+    try expectEqual(13, stock.len);
+    try expectEqual(0x420aed, layout.byIndex(stock, 2).?.size);
+    try expectEqual(12, (try layout.byName(stock, "reservearea")).index);
+
+    const changed = try layout.parseProcMtd(gpa, mtd_header ++
+        "\r\nmtd8: 00260000 00020000 \"reservearea\"\r\nmtd23: 000a0000 00010000 \"kernel backup\"\r\nmtd31: 00040000 00020000 \"bootloader\"\n");
+    defer gpa.free(changed);
+    try expectEqual(3, changed.len);
+    try expectEqual(null, layout.byIndex(changed, 0));
+    try expectEqualSlices(u8, "kernel backup", layout.byIndex(changed, 23).?.name);
+    try expectEqual(0x10000, layout.byIndex(changed, 23).?.erase_size);
+    try expectEqual(8, (try layout.byName(changed, "reservearea")).index);
+    try expectError(error.MissingMtdPartition, layout.byName(changed, "romfile"));
+
+    const ambiguous = try layout.parseProcMtd(gpa, stock_mtd ++ "\nmtd24: 00080000 00020000 \"bootloader\"");
+    defer gpa.free(ambiguous);
+    try expectError(error.AmbiguousMtdName, layout.byName(ambiguous, "bootloader"));
+    try expectError(error.UnexpectedMtdMap, layout.parseProcMtd(gpa, stock_mtd[0 .. stock_mtd.len - 1]));
+    try expectError(error.UnexpectedMtdMap, layout.parseProcMtd(gpa, stock_mtd ++ "\nmtd0: 00080000 00020000 \"bootloader\""));
 }
 
-test "translate only aligned writes to the expected stock parents" {
-    try expectEqual(layout.Block{ .device = 0, .offset = 0 }, layout.blockAt(0).?);
-    try expectEqual(layout.Block{ .device = 0, .offset = 0x60000 }, layout.blockAt(0x60000).?);
-    try expectEqual(layout.Block{ .device = 1, .offset = 0 }, layout.blockAt(0x80000).?);
-    try expectEqual(layout.Block{ .device = 1, .offset = 0x20000 }, layout.blockAt(0xa0000).?);
-    try expectEqual(layout.Block{ .device = 2, .offset = 0 }, layout.blockAt(0xc0000).?);
-    try expectEqual(layout.Block{ .device = 2, .offset = 0x20000 }, layout.blockAt(0xe0000).?);
-    try expectEqual(null, layout.blockAt(0x8ffff));
-    try expectEqual(null, layout.blockAt(0x28c0000));
+test "only map aligned blocks in a contiguous writable prefix" {
+    var map: layout.FlashMap = .{};
+    try expectError(error.InvalidFlashRange, map.append(0x20000, 0x40000));
+    try expectError(error.InvalidFlashRange, map.append(0, 0x40001));
+    try map.append(0, 0x60000);
+    try expectError(error.InvalidFlashRange, map.append(0x80000, 0x40000));
+    try expectError(error.InvalidFlashRange, map.append(0x40000, 0x40000));
+    try map.append(0x60000, 0x40000);
+    try expectEqual(null, map.blockAt(0xa0000));
+    try map.append(0xa0000, 0x100000);
+    try expectEqual(layout.Block{ .device = 0, .offset = 0 }, map.blockAt(0).?);
+    try expectEqual(layout.Block{ .device = 0, .offset = 0x40000 }, map.blockAt(0x40000).?);
+    try expectEqual(layout.Block{ .device = 1, .offset = 0 }, map.blockAt(0x60000).?);
+    try expectEqual(layout.Block{ .device = 1, .offset = 0x20000 }, map.blockAt(0x80000).?);
+    try expectEqual(layout.Block{ .device = 2, .offset = 0 }, map.blockAt(0xa0000).?);
+    try expectEqual(layout.Block{ .device = 2, .offset = 0x20000 }, map.blockAt(0xc0000).?);
+    try expectEqual(null, map.blockAt(0x8ffff));
+    try expectEqual(null, map.blockAt(0x1a0000));
 }
 
 fn get(comptime T: type, data: []const u8, offset: usize) T {
@@ -68,7 +95,6 @@ fn checkBootstrap(fip_size: usize, expected_fip_blocks: u32, expected_end: u32) 
         if (i == block_count - 1) {
             try expectEqualSlices(u8, "EOF", peb[5..8]);
             try expect(std.mem.allEqual(u8, peb[64..], 0xff));
-            try expect(layout.blockAt(expected_end - layout.peb_size) != null);
             continue;
         }
         try expectEqualSlices(u8, "\x00\x00\x00", peb[5..8]);
@@ -136,7 +162,7 @@ test "USTAR size handles non-page-aligned kernel backup" {
     var h = tar.header("mtd02-kernel.bin", 0x420aed);
     try expectEqualSlices(u8, "ustar\x0000", h[257..265]);
     try expectEqual(0x420aed, try std.fmt.parseInt(usize, h[124..135], 8));
-    try expectEqual(0x420c00, tar.paddedSize(0x420aed));
+    try expectEqual(275, tar.padding(0x420aed));
     const stored = try std.fmt.parseInt(usize, h[148..154], 8);
     @memset(h[148..156], ' ');
     var sum: usize = 0;

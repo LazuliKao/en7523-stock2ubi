@@ -1,4 +1,5 @@
 export interface Partition {
+  index: number;
   name: string;
   size: number;
 }
@@ -11,7 +12,7 @@ export interface DeviceData {
 
 const previewData: DeviceData = {
   mode: '前端预览模式，不能刷写设备。请打开设备上运行的工具页面。',
-  partitions: [{ name: 'bootloader', size: 0x80000 }, { name: 'romfile', size: 0x40000 }],
+  partitions: [{ index: 0, name: 'bootloader', size: 0x80000 }, { index: 3, name: 'romfile', size: 0x40000 }],
   limits: null,
 };
 

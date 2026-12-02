@@ -8,9 +8,11 @@ const bootstrap = @import("bootstrap.zig");
 const factory = @import("factory.zig");
 const tar = @import("tar.zig");
 const eql = std.mem.eql;
+const gpa = std.heap.page_allocator;
 
 const html = @embedFile("index.html");
 const upload_type = "application/octet-stream";
+const max_mtd_text = 16 * 1024;
 const zeroes: [2 * tar.block_size]u8 = @splat(0);
 var buffer: [64 * 1024]u8 = undefined;
 var write_buf: [layout.peb_size]u8 = undefined;
@@ -56,13 +58,14 @@ fn parseOptions(args: std.process.Args) !?Options {
     return opt;
 }
 
-fn preflight() !void {
+fn preflight(partitions: []const layout.Partition) !void {
     // Before an upload is available, only check blocks common to all valid sizes.
-    var targets = try mtd.Targets.openChecked(bootstrap.end(1));
+    var targets = try mtd.Targets.openChecked(partitions, bootstrap.end(1));
     targets.close();
 }
 
 const Session = struct {
+    partitions: []const layout.Partition,
     backup_only: bool,
     preflight_error: ?anyerror = null,
     flash_started: bool = false,
@@ -72,15 +75,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const opts = (try parseOptions(init.args)) orelse return;
     if (c.geteuid() != 0) return error.RootRequired;
     try mtd.validateStock();
+    var mtd_text: [max_mtd_text]u8 = undefined;
+    const partitions = try mtd.readPartitions(gpa, &mtd_text);
+    defer gpa.free(partitions);
     if (opts.check) {
-        try preflight();
+        try preflight(partitions);
         try lockMemory();
         std.debug.print("HL202 stock layout, writable MTD geometry and minimum bootstrap range checks passed. The full range is checked after upload. No write was performed.\n", .{});
         return;
     }
 
-    var session: Session = .{ .backup_only = opts.backup_only };
-    if (!opts.backup_only) preflight() catch |err| {
+    var session: Session = .{ .partitions = partitions, .backup_only = opts.backup_only };
+    if (!opts.backup_only) preflight(partitions) catch |err| {
         session.preflight_error = err;
         std.log.err("flash preflight: {s}; backups are available", .{@errorName(err)});
     };
@@ -126,7 +132,7 @@ fn serve(fd: c.fd_t, session: *Session) !bool {
         if (eql(u8, path, "/")) {
             try serveIndex(fd, session);
         } else if (eql(u8, path, "/factory.bin")) {
-            prepareFactory() catch |err| {
+            prepareFactory(session.partitions) catch |err| {
                 std.log.err("factory export: {s}", .{@errorName(err)});
                 try http.reply(fd, "500 Internal Server Error", "无法从原厂 reservearea 生成 factory.bin。请下载原始分区并查看设备日志。\n");
                 return false;
@@ -137,16 +143,17 @@ fn serve(fd: c.fd_t, session: *Session) !bool {
             if (session.flash_started) {
                 try http.reply(fd, "409 Conflict", "已开始写入，本次运行中不再提供原厂备份。\n");
             } else {
-                try backupAll(fd);
+                try backupAll(fd, session.partitions);
             }
         } else if (std.mem.startsWith(u8, path, "/backup/")) {
-            const i = std.fmt.parseInt(usize, path["/backup/".len..], 10) catch layout.partitions.len;
-            if (i >= layout.partitions.len) {
+            const index = std.fmt.parseInt(u32, path["/backup/".len..], 10) catch null;
+            const partition = if (index) |i| layout.byIndex(session.partitions, i) else null;
+            if (partition == null) {
                 try http.reply(fd, "404 Not Found", "分区不存在。\n");
             } else if (session.flash_started) {
                 try http.reply(fd, "409 Conflict", "已开始写入，本次运行中不再提供原厂备份。\n");
             } else {
-                try backupOne(fd, i);
+                try backupOne(fd, partition.?);
             }
         } else try http.reply(fd, "404 Not Found", "页面不存在。\n");
     } else if (eql(u8, request.method, "POST") and eql(u8, path, "/flash")) {
@@ -166,30 +173,40 @@ fn serveIndex(fd: c.fd_t, session: *const Session) !void {
         @errorName(err)
     else
         "";
-    var data_buf: [2048]u8 = undefined;
-    var data: std.Io.Writer = .fixed(&data_buf);
+    var data: std.Io.Writer.Allocating = .init(gpa);
+    defer data.deinit();
     try std.json.Stringify.value(.{
         .mode = mode,
-        .partitions = &layout.partitions,
+        .partitions = session.partitions,
         .limits = .{ .bl = bootstrap.max_bl_size, .fip = bootstrap.max_fip_size },
-    }, .{}, &data);
-    const json = data.buffered();
-    // The JSON lives in an HTML script data block; it must not contain markup.
-    if (std.mem.indexOfScalar(u8, json, '<') != null) return error.InvalidPageData;
+    }, .{}, &data.writer);
+    const json = data.written();
+    // Kernel partition names are data, including any '<' inside a script block.
+    const escaped_len = json.len + 5 * std.mem.count(u8, json, "<");
 
     @setEvalBranchQuota(4 * html.len);
     const prefix = "id=\"device-data\">";
     const placeholder = "null";
     const marker = prefix ++ placeholder ++ "</script>";
     const at = comptime std.mem.indexOf(u8, html, marker).? + prefix.len;
-    try http.head(fd, "200 OK", "text/html; charset=utf-8", html.len - placeholder.len + json.len, null);
+    try http.head(fd, "200 OK", "text/html; charset=utf-8", html.len - placeholder.len + escaped_len, null);
     try os.sendAll(fd, html[0..at]);
-    try os.sendAll(fd, json);
+    var parts = std.mem.splitScalar(u8, json, '<');
+    try os.sendAll(fd, parts.first());
+    while (parts.next()) |part| {
+        try os.sendAll(fd, "\\u003c");
+        try os.sendAll(fd, part);
+    }
     try os.sendAll(fd, html[at + placeholder.len ..]);
 }
 
-fn nameFor(out: []u8, index: usize) ![]const u8 {
-    return std.fmt.bufPrint(out, "mtd{d:0>2}-{s}.bin", .{ index, layout.partitions[index].name });
+fn nameFor(out: *[80]u8, partition: layout.Partition) ![]const u8 {
+    // Keep the kernel label in the UI; only use filename-safe characters in TAR and HTTP.
+    var safe: [60]u8 = undefined;
+    const n = @min(safe.len, partition.name.len);
+    for (safe[0..n], partition.name[0..n]) |*dest, ch|
+        dest.* = if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '-' or ch == '_') ch else '_';
+    return std.fmt.bufPrint(out, "mtd{d:0>2}-{s}.bin", .{ partition.index, safe[0..n] });
 }
 
 fn streamPartition(fd: c.fd_t, source: c.fd_t, size: usize) !void {
@@ -202,17 +219,16 @@ fn streamPartition(fd: c.fd_t, source: c.fd_t, size: usize) !void {
     }
 }
 
-fn backupOne(fd: c.fd_t, i: usize) !void {
-    const source = try mtd.open(i, false);
+fn backupOne(fd: c.fd_t, partition: layout.Partition) !void {
+    const source = try mtd.open(partition.index, false);
     defer os.close(source);
     var name_buf: [80]u8 = undefined;
-    const size = layout.partitions[i].size;
-    try http.head(fd, "200 OK", upload_type, size, try nameFor(&name_buf, i));
-    try streamPartition(fd, source, size);
+    try http.head(fd, "200 OK", upload_type, partition.size, try nameFor(&name_buf, partition));
+    try streamPartition(fd, source, partition.size);
 }
 
-fn prepareFactory() !void {
-    const fd = try mtd.open(layout.reserve, false);
+fn prepareFactory(partitions: []const layout.Partition) !void {
+    const fd = try mtd.openFactory(try layout.byName(partitions, factory.reserve_name));
     defer os.close(fd);
     var source: factory.Source = undefined;
     try mtd.readAt(fd, factory.almac_offset, &source.almac);
@@ -222,27 +238,28 @@ fn prepareFactory() !void {
     try factory.render(&factory_image, &factory_window, &source);
 }
 
-fn backupAll(fd: c.fd_t) !void {
-    var sources: [layout.partitions.len]c.fd_t = @splat(-1);
+fn backupAll(fd: c.fd_t, partitions: []const layout.Partition) !void {
+    const sources = try gpa.alloc(c.fd_t, partitions.len);
+    defer gpa.free(sources);
+    @memset(sources, -1);
     defer for (sources) |source| {
         if (source >= 0) os.close(source);
     };
-    const len = comptime blk: {
-        var len: usize = zeroes.len;
-        for (layout.partitions) |p| len += tar.block_size + tar.paddedSize(p.size);
-        break :blk len;
-    };
-    for (&sources, 0..) |*source, i| source.* = try mtd.open(i, false);
+    var len: u64 = zeroes.len;
+    for (partitions, sources) |p, *source| {
+        len += tar.block_size + @as(u64, p.size) + tar.padding(p.size);
+        source.* = try mtd.open(p.index, false);
+    }
     try http.head(fd, "200 OK", "application/x-tar", len, "hl202-stock-backup.tar");
-    for (layout.partitions, sources, 0..) |p, source, i| {
+    for (partitions, sources) |p, source| {
         var name_buf: [80]u8 = undefined;
-        const h = tar.header(try nameFor(&name_buf, i), p.size);
+        const h = tar.header(try nameFor(&name_buf, p), p.size);
         try os.sendAll(fd, &h);
         try streamPartition(fd, source, p.size);
-        try os.sendAll(fd, zeroes[0 .. tar.paddedSize(p.size) - p.size]);
+        try os.sendAll(fd, zeroes[0..tar.padding(p.size)]);
     }
     try os.sendAll(fd, &zeroes);
-    std.log.info("all {d} stock partitions streamed", .{layout.partitions.len});
+    std.log.info("all {d} stock partitions streamed", .{partitions.len});
 }
 
 fn flashRequest(fd: c.fd_t, session: *Session, request: http.Request) !bool {
@@ -276,7 +293,10 @@ fn reportFlashError(fd: c.fd_t, err: anyerror) !void {
 }
 
 fn install(session: *Session, bl: []const u8, fip: []const u8) !void {
-    var targets = try mtd.Targets.openChecked(bootstrap.end(fip.len));
+    var mtd_text: [max_mtd_text]u8 = undefined;
+    const partitions = try mtd.readPartitions(gpa, &mtd_text);
+    defer gpa.free(partitions);
+    var targets = try mtd.Targets.openChecked(partitions, bootstrap.end(fip.len));
     defer targets.close();
     var seq: u32 = 0;
     try os.random(std.mem.asBytes(&seq));
