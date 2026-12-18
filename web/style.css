@@ -127,6 +127,15 @@ tbody tr:hover { background: var(--hover); }
 #mode, #result { margin-top: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 fieldset { border: 0; margin: 16px 0 0; padding: 0; min-inline-size: 0; }
 fieldset:disabled { opacity: .7; }
+.flash-gate { position: relative; }
+.backup-unlock { margin-top: 16px; min-height: 36px; height: auto; padding-block: 8px; line-height: 1.4; }
+.backup-unlock::after { content: ""; position: absolute; inset: 0; z-index: 2; }
+.backup-unlock:hover { color: var(--text); }
+#flash[data-backup-locked] fieldset { opacity: .55; }
+.backup-confirm { width: min(440px, calc(100% - 32px)); max-width: none; padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); box-shadow: var(--flyout-shadow); }
+.backup-confirm::backdrop { background: #0007; }
+.backup-confirm p { margin-top: 12px; color: var(--muted); }
+.confirm-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; margin-top: 20px; }
 .file-field { display: grid; gap: 4px; min-width: 0; }
 .file-field label { font-weight: 600; }
 .file-field small { color: var(--muted); overflow-wrap: anywhere; }

@@ -40,21 +40,26 @@ fn readIdentitySource(fd: c.fd_t, source: *factory.IdentitySource) !void {
     try mtd.readAt(fd, factory.serial_offset, &source.serial);
 }
 
-pub fn prepareFactory(partitions: []const Partition) !*const [factory.size]u8 {
+fn prepareFactory(partitions: []const Partition, source: *factory.Source) !factory.Identity {
     const fd = try openFactory(try partitions_mod.byName(partitions, factory.reserve_name));
     defer os.close(fd);
-    var source: factory.Source = undefined;
     try readIdentitySource(fd, &source.identity);
     try mtd.readAt(fd, factory.eeprom_offset, &source.eeprom);
     try mtd.readAt(fd, factory.bob_offset, &source.bob);
-    try factory.render(&factory_image, &factory_window, &source);
-    return &factory_image;
+    return factory.render(&factory_image, &factory_window, source);
+}
+
+pub fn factoryExport(partitions: []const Partition, name_buf: []u8) !struct { image: *const [factory.size]u8, name: []const u8 } {
+    var source: factory.Source = undefined;
+    const unit = try prepareFactory(partitions, &source);
+    return .{ .image = &factory_image, .name = try downloadName(name_buf, unit, "_factory.bin") };
 }
 
 pub fn prepareAutomaticFactory(partitions: []const Partition) !*const [factory.payload_size]u8 {
-    const image = try prepareFactory(partitions);
-    if (!factory.hasSupportedBob(image)) return error.InvalidBobCalibration;
-    return image[0..factory.payload_size];
+    var source: factory.Source = undefined;
+    _ = try prepareFactory(partitions, &source);
+    if (!factory.hasSupportedBob(&factory_image)) return error.InvalidBobCalibration;
+    return factory_image[0..factory.payload_size];
 }
 
 pub fn backupName(out: []u8, partitions: []const Partition) ![]const u8 {
@@ -63,11 +68,15 @@ pub fn backupName(out: []u8, partitions: []const Partition) ![]const u8 {
     var source: factory.IdentitySource = undefined;
     try readIdentitySource(fd, &source);
     const unit = try factory.parseIdentity(&factory_image, &factory_window, &source);
-    var safe_serial: [source.serial.len]u8 = undefined;
+    return downloadName(out, unit, ".tar");
+}
+
+fn downloadName(out: []u8, unit: factory.Identity, suffix: []const u8) ![]const u8 {
+    var safe_serial: [@sizeOf(@FieldType(factory.IdentitySource, "serial"))]u8 = undefined;
     for (safe_serial[0..unit.serial.len], unit.serial) |*dest, ch|
         dest.* = if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_') ch else '_';
     const mac = std.fmt.bytesToHex(unit.mac, .upper);
-    return std.fmt.bufPrint(out, "{s}_{s}.tar", .{ safe_serial[0..unit.serial.len], &mac });
+    return std.fmt.bufPrint(out, "{s}_{s}{s}", .{ safe_serial[0..unit.serial.len], &mac, suffix });
 }
 
 const Targets = struct {

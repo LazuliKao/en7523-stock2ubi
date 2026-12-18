@@ -239,7 +239,7 @@ test "export a padded stock gzip label and calibration as HL2-512K" {
         .bob = @splat(0x75),
     };
     source.identity.almac[0..gz.len].* = gz;
-    try factory.render(out, window, &source);
+    _ = try factory.render(out, window, &source);
     try expectEqualSlices(u8, "HL2-512K", out[0..8]);
     try expectEqualSlices(u8, "\xa2\x11\x22\x33\x44\xfe", out[0x10..0x16]);
     try expectEqualSlices(u8, &source.identity.serial, out[0x20..0x2c]);
@@ -250,7 +250,7 @@ test "export a padded stock gzip label and calibration as HL2-512K" {
     try expect(std.mem.allEqual(u8, out[0x20e1..], 0xff));
     try expect(!factory.hasSupportedBob(out));
     source.bob[0x94..0x98].* = "\x01\x07\x05\x07".*;
-    try factory.render(out, window, &source);
+    _ = try factory.render(out, window, &source);
     try expect(factory.hasSupportedBob(out));
 
     source.identity.almac[gz.len - 8] ^= 1;

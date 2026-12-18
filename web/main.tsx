@@ -68,7 +68,7 @@ function Download({ href, title, description, label, onLockedClick, focusOnUnloc
   );
 }
 
-function BackupStep({ partitions, hl202 }: { partitions: Partition[]; hl202: boolean }) {
+function BackupStep({ partitions, hl202, onFullBackup }: { partitions: Partition[]; hl202: boolean; onFullBackup: () => void }) {
   const [choice, setChoice] = useState<BackupChoice | null>(null);
   const [downloadStatus, setDownloadStatus] = useState('');
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress>();
@@ -87,6 +87,7 @@ function BackupStep({ partitions, hl202 }: { partitions: Partition[]; hl202: boo
       }, setDownloadStatus);
       const format = link.pathname === '/backup.tar' ? result.compressed ? '已在浏览器压缩为 TAR.GZ。' : '浏览器不支持压缩，已保留 TAR 格式。' : '';
       setDownloadStatus(`原始数据 SHA-256 校验通过：${result.digest}。${format}文件已交给浏览器保存。`);
+      if (link.pathname === '/backup.tar' && result.compressed) onFullBackup();
     } catch (error) {
       setDownloadProgress(undefined);
       setDownloadStatus(`下载失败：${error instanceof Error ? error.message : '未知错误'}`);
@@ -117,7 +118,7 @@ function BackupStep({ partitions, hl202 }: { partitions: Partition[]; hl202: boo
           description={choice === 'requested' ? '刷引导前保存本机的 MAC 和校准数据（512 KiB）。'
             : choice === 'skipped' ? '已跳过 TAR 备份步骤，可以下载本机校准数据（512 KiB）。'
             : '请先点击「下载备份（TAR.GZ）」，再下载本机校准数据。'}
-          label="下载 factory.bin" onDownload={download} />}
+          label="下载校准文件" onDownload={download} />}
       </div>
       <p class="download-status" role="status">{downloadStatus}</p>
       {downloadProgress && <div class="download-progress">
@@ -148,8 +149,8 @@ function RecoveryStep({ network, selected }: { network?: RecoveryNetwork; select
           再访问 <a href={`http://${network.ipaddr}/`}>{network.ipaddr}</a>。
         </> : selected ? <>请从所选 U-Boot 确认设备 IP 和子网掩码后访问恢复页面。</>
           : <>请先选择 U-Boot FIP，以获取恢复页面的网络地址。</>}</li>
-        <li>若本页提示 <strong>factory 卷已写入</strong> 且 U-Boot 能挂接 UBI，可直接上传 HL202-DU-C UBI 版 <code>squashfs-sysupgrade.itb</code>。若未自动写入，先在「UBI 管理 → 写入卷」将本机 <code>factory.bin</code> 写入 <strong>factory</strong>，偏移和总大小留空。</li>
-        <li>若 UBI 无法挂接，改用 <code>*-initramfs-recovery.bin</code> 初始化；重新初始化时需写入已备份的本机 <code>factory.bin</code>。</li>
+        <li>若本页提示 <strong>factory 卷已写入</strong> 且 U-Boot 能挂接 UBI，可直接上传 HL202-DU-C UBI 版 <code>squashfs-sysupgrade.itb</code>。若未自动写入，先在「UBI 管理 → 写入卷」将本机校准文件 <code>*_factory.bin</code> 写入 <strong>factory</strong>，偏移和总大小留空。</li>
+        <li>若 UBI 无法挂接，改用 <code>*-initramfs-recovery.bin</code> 初始化；重新初始化时需写入已备份的本机校准文件。</li>
       </ol>
     </Step>
   );
@@ -157,6 +158,7 @@ function RecoveryStep({ network, selected }: { network?: RecoveryNetwork; select
 
 function App({ profile, partitions, mode, limits, can_write_factory }: DeviceData) {
   const [plain, setPlain] = useState(false);
+  const [backupReady, setBackupReady] = useState(false);
   const [selectedFip, setSelectedFip] = useState(false);
   const [network, setNetwork] = useState<RecoveryNetwork>();
   const onFipChange = useCallback((selected: boolean) => { setSelectedFip(selected); setNetwork(undefined); }, []);
@@ -198,9 +200,9 @@ function App({ profile, partitions, mode, limits, can_write_factory }: DeviceDat
               </p>
             </div>
           </div>
-          <BackupStep partitions={partitions} hl202={hl202} />
+          <BackupStep partitions={partitions} hl202={hl202} onFullBackup={() => setBackupReady(true)} />
           {hl202 && <>
-            <FlashStep mode={mode} limits={limits} can_write_factory={can_write_factory} plain={plain} onFipChange={onFipChange} onEnvironment={onEnvironment} />
+            <FlashStep mode={mode} limits={limits} can_write_factory={can_write_factory} plain={plain} backupReady={backupReady} onFipChange={onFipChange} onEnvironment={onEnvironment} />
             <RecoveryStep network={network} selected={selectedFip} />
           </>}
         </main>

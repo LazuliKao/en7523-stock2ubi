@@ -89,7 +89,7 @@ pub fn parseIdentity(scratch: *[size]u8, window: *[flate.max_window_len]u8, sour
 
 /// Convert HL202-DU-C stock reservearea fields to the HL2-512K layout.
 /// The output buffer is reused for bounded gzip decompression before packing.
-pub fn render(out: *[size]u8, window: *[flate.max_window_len]u8, source: *const Source) !void {
+pub fn render(out: *[size]u8, window: *[flate.max_window_len]u8, source: *const Source) !Identity {
     for ([_][]const u8{ &source.eeprom, &source.bob }) |field| {
         if (std.mem.allEqual(u8, field, 0xff) or std.mem.allEqual(u8, field, 0))
             return error.MissingCalibration;
@@ -107,4 +107,5 @@ pub fn render(out: *[size]u8, window: *[flate.max_window_len]u8, source: *const 
     }
     out[0x1000..][0..source.eeprom.len].* = source.eeprom;
     out[compact_bob_offset..][0..source.bob.len].* = source.bob;
+    return identity;
 }

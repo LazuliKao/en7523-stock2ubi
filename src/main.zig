@@ -144,14 +144,15 @@ fn serve(fd: c.fd_t, session: *Session) !bool {
                 try http.reply(fd, "404 Not Found", "当前设备不支持校准数据导出。\n");
                 return false;
             };
-            const image = (switch (profile) {
-                .hl202_du_c => hl202.prepareFactory(session.partitions),
+            var name_buf: [40]u8 = undefined;
+            const data = (switch (profile) {
+                .hl202_du_c => hl202.factoryExport(session.partitions, &name_buf),
             }) catch |err| {
                 std.log.err("factory export: {s}", .{@errorName(err)});
                 try http.reply(fd, "500 Internal Server Error", "无法从原厂 reservearea 生成 factory.bin。请下载原始分区并查看设备日志。\n");
                 return false;
             };
-            try backup.image(fd, image, "factory.bin", verified);
+            try backup.image(fd, data.image, data.name, verified);
         } else if (eql(u8, path, "/backup.tar")) {
             if (session.flash_started) {
                 try http.reply(fd, "409 Conflict", "已开始写入，本次运行中不再提供原厂备份。\n");
@@ -259,9 +260,9 @@ fn flashHl202(fd: c.fd_t, session: *Session, request: http.Request) !bool {
     std.log.info("bootstrap and first eraseblock verified; rebooting into U-Boot", .{});
     const handoff = "即将重启。请将电脑直连千兆口的网卡改为 192.168.1.2/24，访问 http://192.168.1.1/。\n";
     const message = if (write_factory)
-        "引导区和本机 factory 卷已写入并读回校验。\n" ++ handoff ++ "若 UBI 正常挂接，可直接上传匹配的 OpenWrt 固件，无需再上传 factory.bin。\n"
+        "引导区和本机 factory 卷已写入并读回校验。\n" ++ handoff ++ "若 UBI 正常挂接，可直接上传匹配的 OpenWrt 固件，无需再上传校准文件。\n"
     else
-        "引导区已写入并读回校验。\n" ++ handoff ++ "首次启动正式 OpenWrt 前，请按下方步骤写入本机 factory.bin。\n";
+        "引导区已写入并读回校验。\n" ++ handoff ++ "首次启动正式 OpenWrt 前，请按下方步骤写入本机校准文件。\n";
     http.reply(fd, "200 OK", message) catch |err|
         std.log.err("flash result response: {s}", .{@errorName(err)});
     return true;

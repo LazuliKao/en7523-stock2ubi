@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
@@ -6,6 +7,41 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 const marker = 'id="device-data">null</script>';
 const embeddedPage = new URL('./src/index.html', import.meta.url);
 const readText = async (url: URL) => (await readFile(url, 'utf8')).replace(/\r\n/g, '\n');
+
+function previewBackup(): Plugin {
+  return {
+    name: 'stock2ubi-preview-backup',
+    apply: 'serve',
+    configureServer(server) {
+      const sample = Buffer.from('en7523-stock2ubi Vite preview; this archive contains no device data.\n');
+      const tar = Buffer.alloc(2048); // One header, one padded file, two end blocks.
+      tar.write('preview.txt', 0);
+      tar.write('0000644', 100);
+      tar.write('0000000', 108);
+      tar.write('0000000', 116);
+      tar.write(sample.length.toString(8).padStart(11, '0'), 124);
+      tar.write('00000000000', 136);
+      tar.fill(0x20, 148, 156);
+      tar.write('0', 156);
+      tar.write('ustar\x0000', 257);
+      const sum = tar.subarray(0, 512).reduce((total, byte) => total + byte, 0);
+      tar.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148);
+      sample.copy(tar, 512);
+      const verified = Buffer.concat([tar, createHash('sha256').update(tar).digest()]);
+
+      server.middlewares.use((req, res, next) => {
+        if (req.method !== 'GET' || req.url !== '/verified/backup.tar') return next();
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': 'attachment; filename="preview-backup.tar"',
+          'Content-Length': verified.length,
+          'Cache-Control': 'no-store',
+        });
+        res.end(verified);
+      });
+    },
+  };
+}
 
 function embeddedHtml(check: boolean): Plugin {
   return {
@@ -49,7 +85,7 @@ export default defineConfig(({ mode }) => ({
       if (!code.includes(original)) this.error('Unexpected LZMA-JS module format');
       return code.replace(original, 'export { LZMA };');
     },
-  }, viteSingleFile(), embeddedHtml(mode === 'check')],
+  }, previewBackup(), viteSingleFile(), embeddedHtml(mode === 'check')],
   build: {
     target: 'es2020',
     modulePreload: false,
