@@ -149,8 +149,8 @@ function RecoveryStep({ network, selected }: { network?: RecoveryNetwork; select
           再访问 <a href={`http://${network.ipaddr}/`}>{network.ipaddr}</a>。
         </> : selected ? <>请从所选 U-Boot 确认设备 IP 和子网掩码后访问恢复页面。</>
           : <>请先选择 U-Boot FIP，以获取恢复页面的网络地址。</>}</li>
-        <li>若本页提示 <strong>factory 卷已写入</strong> 且 U-Boot 能挂接 UBI，可直接上传 HL202-DU-C UBI 版 <code>squashfs-sysupgrade.itb</code>。若未自动写入，先在「UBI 管理 → 写入卷」将本机校准文件 <code>*_factory.bin</code> 写入 <strong>factory</strong>，偏移和总大小留空。</li>
-        <li>若 UBI 无法挂接，改用 <code>*-initramfs-recovery.bin</code> 初始化；重新初始化时需写入已备份的本机校准文件。</li>
+        <li>请使用支持本安装器清理标记的配套 BL1+BL2 和 U-Boot FIP。勾选「自动转换并写入 factory 卷」后，首次启动时 U-Boot 会清理引导前缀之后的旧数据，保留已校验的 <strong>factory</strong> 卷。</li>
+        <li>清理期间保持通电，完成后再安装固件。未自动转换 <strong>factory</strong> 时不启用清理；请保留完整备份和本机 <code>*_factory.bin</code>。</li>
       </ol>
     </Step>
   );

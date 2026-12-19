@@ -167,10 +167,18 @@ pub fn install(gpa: std.mem.Allocator, bl: []const u8, fip: []const u8, write_fa
     seq = @max(seq, 1);
     try lockMemory();
     flash_started.* = true;
-    for (0..bootstrap.blockCount(fip.len, write_factory)) |i| {
+    const eof_index = bootstrap.blockCount(fip.len, write_factory) - 1;
+    var prefix = std.hash.Crc32.init();
+    for (0..eof_index) |i| {
         bootstrap.render(&write_buf, i, fip, calibration, seq);
         try targets.writeVerify(@intCast((1 + i) * layout.peb_size), &write_buf);
+        prefix.update(&write_buf);
     }
+    bootstrap.render(&write_buf, eof_index, fip, calibration, seq);
+    // Do not authorize erasing the stock calibration until its converted copy
+    // has passed the NAND readback above.
+    if (calibration != null) bootstrap.armCleanup(&write_buf, eof_index, ~prefix.final());
+    try targets.writeVerify(@intCast((1 + eof_index) * layout.peb_size), &write_buf);
     @memset(&write_buf, 0xff);
     @memcpy(write_buf[0..bl.len], bl);
     try targets.writeVerify(0, &write_buf);

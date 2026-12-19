@@ -48,6 +48,17 @@ fn ecHeader(header: *[64]u8, seq: u32, eof: bool) void {
     put(u32, header, 60, crc(header[0..60]));
 }
 
+/// Extend BL2's EOF PEB with the U-Boot cleanup handoff. The CRC covers all
+/// preceding UBI PEBs in physical order, including erased padding, but not BL2.
+/// Keep the on-flash format in sync with U-Boot cmd/hl202-stock.c.
+pub fn armCleanup(peb: *[layout.peb_size]u8, index: usize, prefix_crc: u32) void {
+    std.debug.assert(std.mem.eql(u8, peb[5..8], "EOF"));
+    peb[28..36].* = "HL2CLEAN".*;
+    put(u32, peb, 36, @intCast(index));
+    put(u32, peb, 40, prefix_crc);
+    put(u32, peb, 60, crc(peb[0..60]));
+}
+
 fn vidHeader(header: *[64]u8, id: u32, kind: VolumeType, lnum: u32, seq: u64, data: []const u8, used_ebs: u32) void {
     @memset(header, 0);
     put(u32, header, 0, 0x55424921);

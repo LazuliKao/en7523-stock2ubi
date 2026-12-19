@@ -102,8 +102,10 @@ fn checkBootstrap(fip_size: usize, expected_fip_blocks: u32, expected_end: u32, 
     const block_count = boot.blockCount(fip.len, calibration != null);
     var data_written: usize = 0;
     var calibration_written: usize = 0;
+    var prefix = std.hash.Crc32.init();
     for (0..block_count) |i| {
         boot.render(peb, i, fip, calibration, 0x72f31284);
+        if (i == block_count - 1 and calibration != null) boot.armCleanup(peb, i, ~prefix.final());
         try expectEqualSlices(u8, "UBI#", peb[0..4]);
         try expectEqual(0x800, get(u32, peb, 16));
         try expectEqual(0x1000, get(u32, peb, 20));
@@ -111,9 +113,17 @@ fn checkBootstrap(fip_size: usize, expected_fip_blocks: u32, expected_end: u32, 
         try expectEqual(~std.hash.Crc32.hash(peb[0..60]), get(u32, peb, 60));
         if (i == block_count - 1) {
             try expectEqualSlices(u8, "EOF", peb[5..8]);
+            if (calibration != null) {
+                try expectEqualSlices(u8, "HL2CLEAN", peb[28..36]);
+                try expectEqual(i, get(u32, peb, 36));
+                try expectEqual(~prefix.final(), get(u32, peb, 40));
+            } else {
+                try expect(std.mem.allEqual(u8, peb[28..60], 0));
+            }
             try expect(std.mem.allEqual(u8, peb[64..], 0xff));
             continue;
         }
+        prefix.update(peb);
         try expectEqualSlices(u8, "\x00\x00\x00", peb[5..8]);
         const vid = peb[0x800..][0..64];
         const data = peb[0x1000..];

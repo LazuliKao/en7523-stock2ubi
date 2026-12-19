@@ -257,12 +257,18 @@ fn flashHl202(fd: c.fd_t, session: *Session, request: http.Request) !bool {
         return false;
     };
     if (write_factory) std.log.info("converted factory volume verified", .{});
-    std.log.info("bootstrap and first eraseblock verified; rebooting into U-Boot", .{});
-    const handoff = "即将重启。请将电脑直连千兆口的网卡改为 192.168.1.2/24，访问 http://192.168.1.1/。\n";
-    const message = if (write_factory)
-        "引导区和本机 factory 卷已写入并读回校验。\n" ++ handoff ++ "若 UBI 正常挂接，可直接上传匹配的 OpenWrt 固件，无需再上传校准文件。\n"
-    else
-        "引导区已写入并读回校验。\n" ++ handoff ++ "首次启动正式 OpenWrt 前，请按下方步骤写入本机校准文件。\n";
+    const prefix_end = @import("hl202/bootstrap.zig").end(body.len - bl_length, write_factory);
+    std.log.info("bootstrap verified; physical prefix ends at 0x{x}; U-Boot cleanup {s}", .{
+        prefix_end, if (write_factory) "armed" else "not armed (no factory copy)",
+    });
+    var message_buf: [768]u8 = undefined;
+    const message = try std.fmt.bufPrint(&message_buf,
+        "已写入并校验物理前缀 [0, 0x{x:0>8})。\n{s}\n" ++
+        "即将重启，请保持通电、保留备份，并通过 U-Boot 的网络地址访问恢复页面。\n",
+        .{ prefix_end, if (write_factory)
+            "本机 factory 卷已校验。配套 U-Boot 将在首启挂接 UBI 前自动清理剩余 NAND，保留引导和 factory。"
+        else
+            "未转换 factory，未启用自动清理。需从备份恢复本机 factory 并完成离线初始化。" });
     http.reply(fd, "200 OK", message) catch |err|
         std.log.err("flash result response: {s}", .{@errorName(err)});
     return true;
